@@ -1,0 +1,52 @@
+[package]
+name = "airforce-modbot"
+description = "ModShield — hosted multi-platform moderation (Discord + Telegram + Slack). Product: modshield.xyz."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+default-run = "airforce-modbot"
+
+[dependencies]
+airforce-modbot-core = { path = "../core" }
+serde.workspace = true
+serde_json.workspace = true
+serde_urlencoded = "0.7"
+redb = "2"
+toml = "0.8"
+# native_tls (not rustls) for the gateway WebSocket — serenity 0.12 pins
+# tokio-tungstenite 0.21 → rustls 0.22 → rustls-webpki 0.102.x, which has open
+# Dependabot CVEs with no 0.102 patch (fixes only shipped on 0.103). Our own
+# HTTP (reqwest/lettre) still uses rustls 0.23 + webpki ≥ 0.103.13.
+serenity = { version = "0.12", default-features = false, features = ["default_native_tls"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "signal", "net"] }
+# Slack Socket Mode (same tungstenite pin as serenity's gateway).
+tokio-tungstenite = { version = "0.21", features = ["native-tls"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+chrono = "0.4"
+# Optional web dashboard (off unless [dashboard] is configured): a small axum
+# service in the bot process, sharing the same redb store as the gateway.
+axum = "0.7"
+# Serve React dashboard-web/dist (Plan 26 cutover) when DASHBOARD_UI=next.
+tower-http = { version = "0.5", features = ["fs"] }
+rand = "0.8"
+# Resolves dsc.gg vanity redirects (Location header) and backs the AI-moderation
+# classifier call (JSON chat/completions); shares serenity's rustls TLS backend.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+# Signs the bot-bridge requests (X-Airforce-Signature: sha256=<hex HMAC> over the
+# raw body — the same scheme the backend's ticket webhook verifies).
+hmac = "0.12"
+sha2 = "0.10"
+# Async trait objects for provider ports (SMS gateway, etc.).
+async-trait = "0.1"
+# Dashboard account passwords (Plan 09): argon2id password hashing.
+argon2 = "0.5"
+# Apple Sign In client_secret is a short-lived ES256 JWT (Services ID + .p8 key).
+jsonwebtoken = { version = "10.3", default-features = false, features = ["use_pem", "aws_lc_rs"] }
+# Decode Apple id_token payload (middle segment is base64url JSON).
+base64 = { version = "0.22", default-features = false, features = ["std"] }
+# Optional transactional email (Plan 10): email verification + password reset.
+# Off unless SMTP is configured (see `build_mailer`), so this never sends or
+# connects by default. Blocking SMTP transport over rustls (shares the TLS stack).
+lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "rustls-tls", "hostname"] }

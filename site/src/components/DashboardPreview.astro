@@ -1,0 +1,86 @@
+---
+/**
+ * Static, illustrative preview of the hosted dashboard. Labels stay in English
+ * because the dashboard UI itself is English. Exposed to assistive tech as a
+ * single image with a localized description.
+ */
+import { SITE } from "../consts";
+
+interface Props {
+  label: string;
+  note: string;
+}
+const { label, note } = Astro.props;
+
+let host = "dashboard";
+try {
+  host = new URL(SITE.dashboardUrl).host;
+} catch {
+  /* keep fallback */
+}
+
+const sideNav = ["Setup", "Config", "Cases", "Insights", "Config audit", "Team", "Billing"];
+const modules = [
+  { name: "Link & invite filter", on: true },
+  { name: "Flood / raid filter", on: true },
+  { name: "Content automod", on: false },
+  { name: "Anti-nuke", on: false },
+  { name: "AI moderation", on: false },
+];
+const cases = [
+  { n: "#3", rule: "Link filter", action: "Delete + strike", pf: "DC" },
+  { n: "#2", rule: "Flood filter", action: "Bulk delete", pf: "TG" },
+  { n: "#1", rule: "Manual", action: "Warn", pf: "DC" },
+];
+---
+
+<figure class="dp">
+  <div class="dp-window" role="img" aria-label={label}>
+    <div class="dp-chrome">
+      <span class="dp-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+      <span class="dp-url" dir="ltr">{host}</span>
+    </div>
+    <div class="dp-body">
+      <div class="dp-side" aria-hidden="true">
+        <span class="dp-server">
+          <span class="dp-server-ico"></span>
+          <span>Your server</span>
+        </span>
+        {sideNav.map((item, i) => (
+          <span class:list={["dp-side-item", { "is-on": i === 1 }]}>{item}</span>
+        ))}
+      </div>
+      <div class="dp-main" aria-hidden="true">
+        <div class="dp-main-head">
+          <span class="dp-title">Config</span>
+          <span class="dp-chips"><span class="dp-chip dc">Discord</span><span class="dp-chip tg">Telegram</span></span>
+        </div>
+        <ul class="dp-modules">
+          {modules.map((m) => (
+            <li class:list={["dp-module", { "is-on": m.on }]}>
+              <span>{m.name}</span>
+              <span class="dp-state">{m.on ? "On" : "Off"}</span>
+              <span class="dp-toggle"></span>
+            </li>
+          ))}
+        </ul>
+        <div class="dp-cases">
+          <span class="dp-sub">Recent cases</span>
+          <table>
+            <tbody>
+              {cases.map((c) => (
+                <tr>
+                  <td class="dp-mono">{c.n}</td>
+                  <td>{c.rule}</td>
+                  <td class="dp-muted">{c.action}</td>
+                  <td><span class:list={["dp-chip", c.pf === "DC" ? "dc" : "tg"]}>{c.pf}</span></td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </div>
+  <figcaption class="dp-note">{note}</figcaption>
+</figure>

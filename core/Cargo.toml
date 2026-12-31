@@ -1,0 +1,14 @@
+[package]
+name = "airforce-modbot-core"
+description = "Platform-agnostic moderation core for ModShield (hosted product): link filter, jail, strikes, and related pure logic. Storage/config ports are backend-agnostic."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+regex.workspace = true
+once_cell.workspace = true

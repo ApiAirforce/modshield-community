@@ -1,0 +1,284 @@
+---
+import { SITE } from "../consts";
+import { t, tw } from "../i18n/ui";
+import WorkflowFigure from "./WorkflowFigure.astro";
+import DashboardPreview from "./DashboardPreview.astro";
+
+interface Props {
+  lang?: string;
+}
+const { lang = "en" } = Astro.props;
+const c = t(lang);
+const w = tw(lang);
+const pad = (n: number) => String(n).padStart(2, "0");
+// The API docs are English-only, so that link never carries a locale prefix.
+const docsHref = "/docs";
+/** Landing feature cards → marketing pages (order matches features.items). */
+const FEATURE_SLUGS = [
+  "link-filter",
+  "flood-filter",
+  "automod",
+  "jail",
+  "raid",
+  "antinuke",
+  "ai-moderation",
+  "cases",
+] as const;
+---
+
+<section class="hero hero--home" aria-labelledby="hero-title">
+  <div class="wrap hero-grid">
+    <div class="hero-copy">
+      <p class="eyebrow">{c.hero.eyebrow}</p>
+      <h1 id="hero-title">{c.hero.title1} <span class="hero-accent">{c.hero.title2}</span></h1>
+      <p class="sub">{c.hero.sub}</p>
+      <div class="cta">
+        <a class="btn btn-primary btn-lg" href={SITE.dashboardUrl}>
+          {c.hero.ctaPrimary}
+          <svg class="btn-arrow" viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M3 8h9M8.5 4.5 12 8l-3.5 3.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" /></svg>
+        </a>
+        {
+          SITE.inviteUrl && (
+            <a class="btn btn-ghost btn-lg" href={SITE.inviteUrl} target="_blank" rel="noopener">
+              {c.hero.ctaInvite}
+            </a>
+          )
+        }
+        <a class="btn btn-text btn-lg" href="#how">{c.hero.ctaSecondary}</a>
+      </div>
+      <p class="hero-note">{c.hero.note}</p>
+    </div>
+    <div class="hero-art">
+      <WorkflowFigure w={w} />
+    </div>
+  </div>
+</section>
+
+<section id="features" aria-labelledby="features-title">
+  <div class="wrap">
+    <header class="sec-head sec-head--left">
+      <p class="kicker">{c.nav.features}</p>
+      <h2 id="features-title">{c.features.heading}</h2>
+      <p>{c.features.sub}</p>
+    </header>
+    <div class="fgrid">
+      {c.features.items.map((f, i) => {
+        const slug = FEATURE_SLUGS[i];
+        const inner = (
+          <>
+            <span class="fcard-top">
+              <span class="fcard-ico" aria-hidden="true">{f.icon}</span>
+              <span class="fcard-n" aria-hidden="true">{pad(i + 1)}</span>
+            </span>
+            <h3>{f.title}</h3>
+            <p>{f.body}</p>
+            {slug && (
+              <span class="fcard-more">
+                {w.learnMore}
+                <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M3 8h9M8.5 4.5 12 8l-3.5 3.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" /></svg>
+              </span>
+            )}
+          </>
+        );
+        return slug ? (
+          <a class="fcard" href={`/features/${slug}`}>{inner}</a>
+        ) : (
+          <article class="fcard">{inner}</article>
+        );
+      })}
+    </div>
+  </div>
+</section>
+
+<section id="how" aria-labelledby="how-title">
+  <div class="wrap">
+    <header class="sec-head sec-head--left">
+      <p class="kicker">{c.nav.how}</p>
+      <h2 id="how-title">{c.how.heading}</h2>
+      <p>{c.how.sub}</p>
+    </header>
+    <ol class="steps">
+      {c.how.steps.map((s, i) => (
+        <li class="steps-item">
+          <span class="steps-n" aria-hidden="true">{pad(i + 1)}</span>
+          <h3>{s.title}</h3>
+          <p>{s.body}</p>
+        </li>
+      ))}
+    </ol>
+  </div>
+</section>
+
+<section id="dashboard" class="band" aria-labelledby="dashboard-title">
+  <div class="wrap split split--wide">
+    <div class="split-copy">
+      <h2 id="dashboard-title">{c.dashboard.heading}</h2>
+      <p class="lead">{c.dashboard.lead}</p>
+      <ul class="checks">
+        {c.dashboard.bullets.map((b) => (
+          <li><strong>{b.b}</strong> {b.t}</li>
+        ))}
+      </ul>
+      <div class="cta cta--left">
+        <a class="btn btn-primary" href={SITE.dashboardUrl}>{c.nav.openDashboard}</a>
+      </div>
+    </div>
+    <DashboardPreview label={w.previewLabel} note={w.previewNote} />
+  </div>
+</section>
+
+<section id="ai" aria-labelledby="ai-title">
+  <div class="wrap split">
+    <div class="verdict-card" aria-hidden="true">
+      <div class="verdict-msg">
+        <span class="verdict-flag"></span>
+        <span>{c.ai.verdictScamText}</span>
+      </div>
+      <dl class="verdict">
+        <dt class="vk">flagged</dt><dd class="vv bad">true</dd>
+        <dt class="vk">category</dt><dd class="vv">scam</dd>
+        <dt class="vk">action</dt><dd class="vv">delete + strike</dd>
+      </dl>
+    </div>
+    <div class="split-copy">
+      <h2 id="ai-title">{c.ai.heading}</h2>
+      <p class="lead">{c.ai.lead}</p>
+      <ul class="checks">
+        {c.ai.bullets.map((b) => (
+          <li><strong>{b.b}</strong> {b.t}</li>
+        ))}
+      </ul>
+    </div>
+  </div>
+</section>
+
+<section id="platform" aria-labelledby="platform-title">
+  <div class="wrap">
+    <header class="sec-head sec-head--left">
+      <p class="kicker">{c.nav.platform}</p>
+      <h2 id="platform-title">{c.platform.heading}</h2>
+      <p>{c.platform.sub}</p>
+    </header>
+    <div class="grid">
+      {c.platform.cards.map((f) => (
+        <article class="card">
+          <h3><span class="ico" aria-hidden="true">{f.icon}</span>{f.title}</h3>
+          <p>{f.body}</p>
+        </article>
+      ))}
+    </div>
+    <div class="codewin" dir="ltr">
+      <div class="codewin-bar"><span class="dp-dots" aria-hidden="true"><i></i><i></i><i></i></span><span class="codewin-title">REST API · v1</span></div>
+      <div>
+        <pre tabindex="0"><code>{`# read a server's recent moderation cases
+curl -H "Authorization: Bearer mb_<id>_<secret>" \\
+  ${SITE.apiBase}/servers/<server-id>/cases
+
+# turn the link filter on from your own deploy pipeline
+curl -X PUT -H "Authorization: Bearer mb_<id>_<secret>" \\
+  -H "Content-Type: application/json" -d '{"enabled":true}' \\
+  ${SITE.apiBase}/servers/<server-id>/config/link`}</code></pre>
+      </div>
+    </div>
+    <div class="cta cta--left">
+      <a class="btn btn-primary" href={`${docsHref}/api`}>{c.platform.ctaDocs}</a>
+      <a class="btn btn-ghost" href={docsHref}>All documentation</a>
+      <a class="btn btn-ghost" href={SITE.dashboardUrl}>{c.platform.ctaKey}</a>
+    </div>
+  </div>
+</section>
+
+<section id="pricing" class="band" aria-labelledby="pricing-title">
+  <div class="wrap">
+    <header class="sec-head">
+      <p class="kicker">{c.nav.pricing}</p>
+      <h2 id="pricing-title">{c.pricing.heading}</h2>
+      <p>{c.pricing.sub}</p>
+    </header>
+    <div class="pricing-grid">
+      {[c.pricing.free, c.pricing.premium].map((plan) => (
+        <article class:list={["price-card", { featured: plan.featured }]}>
+          {plan.badge && <span class="price-badge">{plan.badge}</span>}
+          <h3>{plan.name}</h3>
+          <div class="price-row">
+            <span class="price-amount">{plan.price}</span>
+            <span class="price-period">{plan.period}</span>
+          </div>
+          {plan.priceNote && <p class="price-note">{plan.priceNote}</p>}
+          {plan.altPrice && (
+            <div class="price-alt">
+              <span class="price-amount alt">{plan.altPrice}</span>
+              <span class="price-period">{plan.altPeriod}</span>
+              {plan.altNote && <span class="price-alt-note">{plan.altNote}</span>}
+            </div>
+          )}
+          <p class="price-blurb">{plan.blurb}</p>
+          <ul class="price-features">
+            {plan.features.map((f) => (
+              <li>{f}</li>
+            ))}
+          </ul>
+          <a class:list={["btn", "price-cta", plan.featured ? "btn-primary" : "btn-ghost"]} href={SITE.dashboardUrl}>
+            {plan.cta}
+          </a>
+        </article>
+      ))}
+    </div>
+    <p class="pricing-foot">{c.pricing.note}</p>
+    <p class="pricing-foot pricing-foot--tight">
+      Need reselling, white-label, or high volume?
+      <a href="/contact">Contact us for a custom plan →</a>
+    </p>
+  </div>
+</section>
+
+<section id="trust" aria-labelledby="trust-title">
+  <div class="wrap">
+    <header class="sec-head sec-head--left">
+      <h2 id="trust-title">{c.trust.heading}</h2>
+      <p>{c.trust.sub}</p>
+    </header>
+    <div class="trust-grid">
+      {c.trust.cards.map((f) => (
+        <article class="trust-item">
+          <span class="trust-ico" aria-hidden="true">{f.icon}</span>
+          <h3>{f.title}</h3>
+          <p>{f.body}</p>
+        </article>
+      ))}
+    </div>
+  </div>
+</section>
+
+<section id="faq" aria-labelledby="faq-title">
+  <div class="wrap faq-layout">
+    <header class="sec-head sec-head--left">
+      <p class="kicker">{c.nav.faq}</p>
+      <h2 id="faq-title">{c.faq.heading}</h2>
+    </header>
+    <div class="faq">
+      {c.faq.items.map((item) => (
+        <details>
+          <summary>{item.q}</summary>
+          <p>{item.a}</p>
+        </details>
+      ))}
+    </div>
+  </div>
+</section>
+
+<section class="closer" aria-labelledby="closer-title">
+  <div class="wrap">
+    <div class="closer-panel">
+      <h2 id="closer-title">{c.closer.heading}</h2>
+      <p class="sub">{c.closer.sub}</p>
+      <div class="cta">
+        <a class="btn btn-primary btn-lg" href={SITE.dashboardUrl}>
+          {c.closer.cta}
+          <svg class="btn-arrow" viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M3 8h9M8.5 4.5 12 8l-3.5 3.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" /></svg>
+        </a>
+        <a class="btn btn-ghost btn-lg" href="/docs">{c.nav.docs ?? c.nav.api}</a>
+      </div>
+    </div>
+  </div>
+</section>

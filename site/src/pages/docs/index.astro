@@ -1,0 +1,25 @@
+---
+import DocsLayout from "../../layouts/DocsLayout.astro";
+import { getDocPage } from "../../content/docs-pages";
+import { SITE } from "../../consts";
+
+const page = getDocPage("")!;
+---
+
+<DocsLayout slug="" title={page.title} description={page.description}>
+  <p class="docs-crumb"><a href="/">Home</a> / Docs</p>
+  <h1>{page.title}</h1>
+  <p class="docs-lead">{page.description}</p>
+  {
+    page.sections.map((s) => (
+      <section>
+        <h2 id={s.h.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "")}>{s.h}</h2>
+        <Fragment set:html={s.html} />
+      </section>
+    ))
+  }
+  <p class="docs-foot">
+    Product: <a href={SITE.domain}>{SITE.name}</a> ·
+    <a href={SITE.dashboardUrl}>Open dashboard</a>
+  </p>
+</DocsLayout>

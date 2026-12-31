@@ -1,0 +1,177 @@
+---
+import Base from "../../layouts/Base.astro";
+import { SITE } from "../../consts";
+import {
+  featureHref,
+  featuresByCategory,
+  FEATURE_CATEGORY_LABEL,
+} from "../../content/features";
+
+const moderation = featuresByCategory("moderation");
+const community = featuresByCategory("community");
+const totalCount = moderation.length + community.length;
+---
+
+<Base
+  title="Features"
+  description="ModShield product overviews for moderation defences and community tools — setup guides live in the docs."
+  bodyClass="is-feature"
+>
+  <div class="feat-index wrap">
+    <p class="feat-crumb">
+      <a href="/">Home</a>
+      <span aria-hidden="true"> / </span>
+      <span>Features</span>
+    </p>
+    <h1>Features</h1>
+    <p class="feat-index-lead">
+      Product pages for every core defence and community plugin: how it works, real situations, what you control, and
+      FAQ. Dashboard paths and slash commands stay in the <a href="/docs">setup docs</a>.
+    </p>
+
+    <div class="feat-index-search" role="search">
+      <label class="visually-hidden" for="feat-search">Search features</label>
+      <div class="feat-index-search-row">
+        <span class="feat-index-search-ico" aria-hidden="true">⌕</span>
+        <input
+          type="search"
+          id="feat-search"
+          class="feat-index-search-input"
+          placeholder="Search features…"
+          autocomplete="off"
+          spellcheck="false"
+          enterkeyhint="search"
+        />
+        <button type="button" class="feat-index-search-clear" id="feat-search-clear" hidden>
+          Clear
+        </button>
+      </div>
+      <p class="feat-index-search-meta" id="feat-search-meta" aria-live="polite">
+        {totalCount} features
+      </p>
+    </div>
+
+    <p class="feat-index-empty" id="feat-search-empty" hidden>
+      No features match your search. Try another keyword or
+      <button type="button" class="feat-index-empty-clear" id="feat-search-empty-clear">clear the search</button>.
+    </p>
+
+    <section class="feat-index-section" data-feat-section>
+      <h2 class="feat-index-section-title">{FEATURE_CATEGORY_LABEL.moderation}</h2>
+      <p class="feat-index-section-sub">Filters, jail, raid, anti-nuke, AI, and the case pipeline.</p>
+      <div class="feat-index-grid">
+        {
+          moderation.map((f) => (
+            <a
+              class="feat-index-card"
+              href={featureHref(f.slug)}
+              data-feat-card
+              data-search={[f.title, f.description, f.slug, f.lead, ...(f.highlights || [])].join(" ").toLowerCase()}
+            >
+              <h3>
+                <span class="ico" aria-hidden="true">
+                  {f.icon}
+                </span>
+                {f.title}
+              </h3>
+              <p>{f.description}</p>
+              <span class="card-more">Overview →</span>
+            </a>
+          ))
+        }
+      </div>
+    </section>
+
+    <section class="feat-index-section" data-feat-section>
+      <h2 class="feat-index-section-title">{FEATURE_CATEGORY_LABEL.community}</h2>
+      <p class="feat-index-section-sub">Engagement and ops tools — off by default until you enable them.</p>
+      <div class="feat-index-grid">
+        {
+          community.map((f) => (
+            <a
+              class="feat-index-card"
+              href={featureHref(f.slug)}
+              data-feat-card
+              data-search={[f.title, f.description, f.slug, f.lead, ...(f.highlights || [])].join(" ").toLowerCase()}
+            >
+              <h3>
+                <span class="ico" aria-hidden="true">
+                  {f.icon}
+                </span>
+                {f.title}
+              </h3>
+              <p>{f.description}</p>
+              <span class="card-more">Overview →</span>
+            </a>
+          ))
+        }
+      </div>
+    </section>
+
+    <p class="feat-index-foot">
+      Prefer step-by-step setup? Start with <a href="/docs/getting-started">Getting started</a>
+      or <a href={SITE.dashboardUrl}>open the dashboard</a>.
+    </p>
+  </div>
+
+  <script>
+    const input = document.getElementById("feat-search");
+    const clearBtn = document.getElementById("feat-search-clear");
+    const emptyClear = document.getElementById("feat-search-empty-clear");
+    const meta = document.getElementById("feat-search-meta");
+    const empty = document.getElementById("feat-search-empty");
+    const cards = Array.from(document.querySelectorAll("[data-feat-card]"));
+    const sections = Array.from(document.querySelectorAll("[data-feat-section]"));
+    const total = cards.length;
+
+    function applyFilter() {
+      if (!(input instanceof HTMLInputElement)) return;
+      const q = input.value.trim().toLowerCase();
+      const terms = q.split(/\s+/).filter(Boolean);
+      let shown = 0;
+
+      for (const card of cards) {
+        const hay = (card.getAttribute("data-search") || "").toLowerCase();
+        const match = terms.length === 0 || terms.every((t) => hay.includes(t));
+        card.toggleAttribute("hidden", !match);
+        if (match) shown += 1;
+      }
+
+      for (const section of sections) {
+        const any = section.querySelector("[data-feat-card]:not([hidden])");
+        section.toggleAttribute("hidden", !any);
+      }
+
+      if (clearBtn) clearBtn.hidden = q.length === 0;
+      if (empty) empty.hidden = shown !== 0 || total === 0;
+      if (meta) {
+        meta.textContent =
+          q.length === 0
+            ? `${total} features`
+            : shown === 0
+              ? `No matches for “${input.value.trim()}”`
+              : `${shown} of ${total} features`;
+      }
+    }
+
+    function clearSearch() {
+      if (!(input instanceof HTMLInputElement)) return;
+      input.value = "";
+      applyFilter();
+      input.focus();
+    }
+
+    input?.addEventListener("input", applyFilter);
+    clearBtn?.addEventListener("click", clearSearch);
+    emptyClear?.addEventListener("click", clearSearch);
+
+    // Support /features?q=jail deep-links
+    try {
+      const q = new URLSearchParams(location.search).get("q");
+      if (q && input instanceof HTMLInputElement) {
+        input.value = q;
+        applyFilter();
+      }
+    } catch (_) {}
+  </script>
+</Base>

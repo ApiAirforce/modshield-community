@@ -1,0 +1,126 @@
+# ModShield (modshield) — bootstrap configuration.
+# Product: https://modshield.xyz
+#
+# Only START-UP settings live here. The day-to-day moderation settings
+# (whitelist, strike threshold, exemptions, jail role/channel, …) are managed at
+# RUNTIME via the bot's admin slash commands and stored in the embedded database
+# — you do NOT edit or restart for those.
+#
+# Copy this file to `config.toml` and fill it in. NEVER commit your real
+# `config.toml` (it is git-ignored).
+
+# Discord bot token. Prefer the DISCORD_TOKEN environment variable in production
+# so the secret never lands in a file. If both are set, the env var wins.
+# token = "YOUR_BOT_TOKEN"
+
+# The guild (server) the bot operates in. Enable Developer Mode in Discord, then
+# right-click your server icon → "Copy Server ID". Slash commands register here.
+guild_id = "000000000000000000"
+
+# Discord user IDs allowed to run the admin slash commands, IN ADDITION to anyone
+# who already has the "Manage Server" permission. Optional — leave empty to rely
+# purely on the Manage Server permission.
+owner_ids = []
+
+# Path to the embedded database file (created on first run).
+db_path = "modbot.redb"
+
+# ── Premium / DeloPay (hosted only; optional) ────────────────────────────────
+# Checkout + webhooks run inside the dashboard process. No card data is stored
+# here. Set on the host (never commit):
+#   DELOPAY_API_KEY=…
+#   DELOPAY_WEBHOOK_SECRET=…
+#   DELOPAY_BASE_URL=https://…   # optional
+# Point the DeloPay shop webhook at  <dashboard_base_url>/api/billing/webhook
+
+# ── Optional web dashboard ───────────────────────────────────────────────────
+# A small web UI (run inside the bot process, sharing this same database) to
+# configure every per-guild setting in a browser instead of slash commands.
+# Leave this section out (or enabled = false) to keep it off.
+#
+# Login can be email/password, Telegram Login Widget, and/or Discord OAuth if
+# Client ID + Secret are set. Add  <base_url>/api/callback  (and oauth callbacks
+# for other providers) as redirect URLs in the provider consoles.
+#
+# [dashboard]
+# enabled = true
+# bind = "127.0.0.1:8080"                  # where the HTTP server listens
+# base_url = "https://mod.example.com"     # public URL (no trailing slash); used
+#                                          # to build the OAuth redirect
+# oauth_client_id = "YOUR_APP_CLIENT_ID"
+# oauth_client_secret = "YOUR_OAUTH_SECRET"
+
+# ── Optional backend / AI integration ────────────────────────────────────────
+# Product-agnostic: "airforce" is just one preset. User-facing commands served in
+# Discord DMs (and on Telegram, below): /ask and /models exist when the env var
+# NAMED by api_key_env holds a key (the same key AI moderation uses); /link and
+# /balance exist when the bridge secret (env var named by bridge_secret_env) is
+# set. With neither, DMs stay ignored — a pure moderation bot. See
+# docs/integrations.md. (The legacy section name `[airforce]` still parses.)
+#
+# [integration]
+# preset = "airforce"                      # label only: "airforce" | "generic"
+# base_url = "https://api.airforce"        # OpenAI-compatible base; no slash, no /v1
+# api_key_env = "AIRFORCE_API_KEY"         # env var NAME of the LLM key
+# default_model = "gpt-4o-mini"            # model /ask uses
+# bridge_secret_env = "AIRFORCE_BRIDGE_SECRET"  # empty ⇒ /link + /balance OFF
+# balance_word = "balance"                 # product-neutral /balance labels
+# currency = "$"
+
+# ── Optional external operator-dashboard panels ──────────────────────────────
+# Surface your product's own data (e.g. support tickets) in the operator
+# dashboard WITHOUT forking — two kinds. Operator-only (owner_ids). Full contract:
+# docs/integrations.md.
+#
+# API-PROXY: the bot fetches the endpoint server-side, injecting the secret from
+# the env var named by auth_env (it NEVER reaches the browser), and tabulates the
+# JSON. SSRF-safe: the URL is fixed here, the browser only ever names the panel id.
+# [[panels]]
+# id = "tickets"                           # slug [a-z0-9_-]; becomes the tab + :id
+# title = "Support tickets"
+# kind = "api"
+# url = "https://support.example.com/api/tickets"   # https; host fixed here
+# auth_env = "SUPPORT_API_TOKEN"           # env var NAME of the secret (server-side only)
+# auth_scheme = "bearer"                   # "bearer" | "header" | "none"
+# row_path = "/data"                       # JSON pointer to the array (optional)
+# columns = ["id", "subject", "status", "created_at"]   # optional selection/order
+# query_allow = ["status", "limit"]        # query keys the operator may forward
+# timeout_ms = 5000                        # ≤ 15000
+# max_bytes = 262144                       # ≤ 2 MiB
+#
+# IFRAME: embed an external URL as a sandboxed tab. No secret is attached (the
+# browser loads it) — the target must allow framing + use its own SSO.
+# [[panels]]
+# id = "status"
+# title = "Status"
+# kind = "iframe"
+# url = "https://status.example.com"
+
+# ── Optional Telegram transport ──────────────────────────────────────────────
+# Serves the SAME assistant skills over Telegram private chats (long-poll; no
+# webhook, no extra service). The token comes from the env var named below
+# (create a bot via @BotFather). Group moderation uses the same core filters.
+#
+# [telegram]
+# enabled = true
+# token_env = "TELEGRAM_BOT_TOKEN"
+
+# ── Optional Slack transport ─────────────────────────────────────────────────
+# HTTP (with dashboard):
+#   Events:        {base_url}/api/slack/events
+#   Slash cmds:    {base_url}/api/slack/commands
+#   Interactivity: {base_url}/api/slack/interactions
+# Without dashboard: [slack].bind (default 127.0.0.1:8091).
+# Socket Mode (optional): set SLACK_APP_TOKEN=xapp-… (connections:write).
+# Config keys: slack:{TEAM_ID}. Docs: /docs/platforms/slack
+# Env (never commit):
+#   SLACK_BOT_TOKEN=xoxb-…
+#   SLACK_SIGNING_SECRET=…
+#   SLACK_APP_TOKEN=xapp-…          # optional Socket Mode
+#
+# [slack]
+# enabled = true
+# bot_token_env = "SLACK_BOT_TOKEN"
+# signing_secret_env = "SLACK_SIGNING_SECRET"
+# app_token_env = "SLACK_APP_TOKEN"
+# bind = "127.0.0.1:8091"

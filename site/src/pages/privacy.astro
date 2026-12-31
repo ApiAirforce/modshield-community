@@ -1,0 +1,167 @@
+---
+import Base from "../layouts/Base.astro";
+import { SITE, LEGAL } from "../consts";
+---
+
+<Base
+  title="Privacy Policy"
+  description={`What ${SITE.name} processes when it moderates your Discord server or Telegram group, what it stores, how long, and who else sees it.`}
+>
+  <section style="border-top:0">
+    <div class="wrap prose">
+      <h1 style="font-size:38px;margin-bottom:6px">Privacy Policy</h1>
+      <p class="upd">Last updated: {LEGAL.updated}</p>
+
+      <p>
+        A moderation bot has to read messages to moderate them. This policy says plainly what
+        {" "}{SITE.name} looks at, what it keeps, what it does not keep, and the one case where a message
+        leaves our systems. Operated by <strong>{LEGAL.company}</strong>.
+      </p>
+
+      <h2>1. Who decides what</h2>
+      <p>
+        For your dashboard account, we are the data controller. For the moderation of a server or group,
+        the <strong>administrator who enables the bot decides</strong> which filters run and what they do —
+        we process messages on their instructions, as their processor. If you are a member of a moderated
+        community, your first point of contact is that community's administrators.
+      </p>
+
+      <h2>2. What we process</h2>
+
+      <h3>Messages (read, not archived)</h3>
+      <p>
+        To run a filter, the bot must look at the message: its text, its links, its attachments' metadata,
+        the author and the channel. This happens <strong>in memory, as the message arrives</strong>. We do
+        not build an archive of your community's conversations, and we do not store message content as
+        such. Short-lived counters (for example, a sliding window used to detect a flood burst) are held in
+        memory and lost on restart.
+      </p>
+
+      <h3>Moderation records (stored)</h3>
+      <p>When the bot acts, it records what it did, so that you can audit and reverse it:</p>
+      <ul>
+        <li><strong>Strikes</strong> — the platform user id, the server, a count, a short reason (for example “advertising”), and timestamps.</li>
+        <li><strong>Cases</strong> — a numbered mod-log entry: the user, the moderator, the action, a short reason, the time, and any duration.</li>
+        <li><strong>Quarantine records</strong> — the roles a member had before being jailed, so they can be given back on release.</li>
+        <li><strong>Server settings</strong> — your filter configuration, allowlists and exemptions.</li>
+      </ul>
+      <p>
+        These records contain identifiers and short reasons — not transcripts of conversations.
+      </p>
+
+      <h3>Dashboard accounts</h3>
+      <ul>
+        <li>Your email address (if you register with one) and a password <strong>hash</strong> — we never store the password itself.</li>
+        <li>Linked platform identities you choose to connect: the provider (Discord, Telegram, Google, GitHub), your user id there, and your username.</li>
+        <li>The servers and groups you administer, so the dashboard can show them to you.</li>
+        <li>Teams you create or join, and your role in them.</li>
+        <li>A login session, held in memory and expiring automatically.</li>
+      </ul>
+
+      <h2>3. AI moderation — the one case where a message leaves us</h2>
+      <p class="callout">
+        If a server administrator switches <strong>AI moderation</strong> on, the text of a message that
+        passes the pre-filters is sent to a third-party AI provider so it can be classified. That provider
+        processes it under its own terms. This is the only feature that sends message content outside our
+        systems.
+      </p>
+      <ul>
+        <li>It is <strong>off by default</strong> and must be enabled per server by an administrator.</li>
+        <li>Short and trivial messages are filtered out before any call is made, and a hard daily cap limits how many messages can ever be sent.</li>
+        <li>Only the message text is sent — not your server's history, not your member list.</li>
+        <li>The classification result (flagged or not, a category, a confidence) is used to decide the action; we do not retain the message content.</li>
+      </ul>
+      <p>
+        If you do not want message content leaving our systems, leave AI moderation off. Every other filter
+        runs entirely on our servers.
+      </p>
+
+      <h2>4. Why we process it</h2>
+      <ul>
+        <li>To provide the moderation you configured (contract performance, GDPR Art. 6(1)(b)).</li>
+        <li>To authenticate you and keep accounts secure.</li>
+        <li>To keep the Service stable and prevent abuse of it (legitimate interests, Art. 6(1)(f)).</li>
+        <li>To comply with legal obligations.</li>
+      </ul>
+      <p>We do not sell your data. We do not use it for advertising. We do not profile your members.</p>
+
+      <h2>5. Where it is stored, and for how long</h2>
+      <p>
+        Data is stored on servers located in <strong>{LEGAL.hostingRegion}</strong>, encrypted in transit,
+        with access restricted to the operators of the Service.
+      </p>
+      <ul>
+        <li><strong>Moderation records</strong> stay until you remove them — clearing a member's strikes or releasing them from quarantine deletes the corresponding record — or until the server stops using the Service.</li>
+        <li><strong>Strikes decay</strong> on the schedule you configure, so a past offence does not follow a member indefinitely.</li>
+        <li><strong>Sessions</strong> expire automatically and are never written to disk.</li>
+        <li><strong>Account data</strong> is kept while the account exists.</li>
+      </ul>
+
+      <h2>6. Third parties</h2>
+      <ul>
+        <li><strong>Discord and Telegram</strong> — the platforms the bot operates on. Their handling of your data is governed by their own policies.</li>
+        <li><strong>The AI provider</strong> — only where AI moderation is enabled (see section 3).</li>
+        <li><strong>Cloudflare</strong> — serves this website and the dashboard, and processes connection metadata (such as IP addresses) for security and delivery.</li>
+        <li><strong>A payment provider</strong> — only if and when paid plans are introduced. Card details would be handled by that provider and never stored by us.</li>
+      </ul>
+      <p>
+        <strong>This marketing website sets no cookies, runs no analytics and carries no advertising.</strong>
+        The dashboard uses a single necessary cookie: your login session.
+      </p>
+
+      <h2>7. Your rights</h2>
+      <p>Depending on where you live, you may have the right to:</p>
+      <ul>
+        <li>access a copy of your personal data (GDPR Art. 15; CCPA §1798.100);</li>
+        <li>have it corrected (Art. 16);</li>
+        <li>have it erased (Art. 17; CCPA §1798.105);</li>
+        <li>restrict or object to processing (Arts. 18–21);</li>
+        <li>receive it in a portable form (Art. 20);</li>
+        <li>withdraw consent, without affecting processing done before you withdrew it (Art. 7(3)).</li>
+      </ul>
+      <p>
+        To exercise a right, write to <a href={`mailto:${LEGAL.privacyEmail}`}>{LEGAL.privacyEmail}</a>. We
+        respond within the timelines the law in your jurisdiction requires. If you are a member of a
+        moderated community and your request concerns that community's moderation records, we may need to
+        refer you to its administrators, who decide what is processed there.
+      </p>
+
+      <h2>8. International transfers</h2>
+      <p>
+        {LEGAL.company} is established in the United States while the Service's data is stored in
+        {" "}{LEGAL.hostingRegion}. Where personal data is transferred outside the EEA — to us, or to a
+        processor such as an AI provider — the transfer relies on an adequacy decision where one applies, or
+        otherwise on Standard Contractual Clauses. A copy is available on request at
+        {" "}<a href={`mailto:${LEGAL.privacyEmail}`}>{LEGAL.privacyEmail}</a>.
+      </p>
+
+      <h2>9. Children</h2>
+      <p>
+        The Service is not directed at children under 16 and we do not knowingly collect their personal data.
+        If you believe a child has provided us data, contact
+        {" "}<a href={`mailto:${LEGAL.privacyEmail}`}>{LEGAL.privacyEmail}</a> and we will delete it without
+        undue delay.
+      </p>
+
+      <h2>10. Complaints</h2>
+      <p>
+        EU/EEA residents may lodge a complaint with a supervisory authority (GDPR Art. 77), in the member
+        state of their residence, place of work, or where the alleged infringement took place.
+      </p>
+
+      <h2>11. Changes</h2>
+      <p>
+        We may update this policy to reflect changes in the Service, the law, or our practices. Material
+        changes will be communicated as required by applicable law.
+      </p>
+
+      <h2>12. Contact</h2>
+      <address>
+        <strong>{LEGAL.company}</strong><br />
+        {LEGAL.addressLines.map((l) => (<>{l}<br /></>))}
+        Privacy: <a href={`mailto:${LEGAL.privacyEmail}`}>{LEGAL.privacyEmail}</a><br />
+        Support: <a href={`mailto:${LEGAL.supportEmail}`}>{LEGAL.supportEmail}</a>
+      </address>
+    </div>
+  </section>
+</Base>

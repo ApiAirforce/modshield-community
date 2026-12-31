@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>ModShield Dashboard</title>
+  <script>
+    try {
+      var raw = localStorage.getItem("modshield_ui_theme");
+      var id = "midnight";
+      if (raw) {
+        var s = JSON.parse(raw);
+        if (s && s.presetId) id = s.presetId;
+      }
+      document.documentElement.dataset.theme = id;
+    } catch (e) {
+      document.documentElement.dataset.theme = "midnight";
+    }
+  </script>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <header>
+    <div class="brand">🛡️ <span>ModShield</span> Dashboard</div>
+    <div id="userbox"></div>
+  </header>
+  <main id="app">
+    <p class="loading">Loading…</p>
+  </main>
+  <footer>ModShield · same settings as slash commands and the public API.</footer>
+  <script src="/theme.js"></script>
+  <script>
+    if (window.ModshieldTheme) window.ModshieldTheme.bootstrap();
+  </script>
+  <script src="/app.js"></script>
+</body>
+</html>

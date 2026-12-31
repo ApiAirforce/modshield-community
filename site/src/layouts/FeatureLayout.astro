@@ -1,0 +1,369 @@
+---
+import Base from "./Base.astro";
+import { SITE } from "../consts";
+import type { FeaturePage } from "../content/features";
+import {
+  featureCategory,
+  FEATURE_CATEGORY_LABEL,
+  featureDocsHref,
+  FEATURE_PAGES,
+  featureHref,
+  featureVisual,
+  getFeaturePage,
+} from "../content/features";
+
+interface Props {
+  feature: FeaturePage;
+}
+
+const { feature } = Astro.props;
+const docsUrl = featureDocsHref(feature.docsSlug);
+const cat = featureCategory(feature);
+const visual = featureVisual(feature);
+const related = feature.pairsWith
+  .map((s) => getFeaturePage(s))
+  .filter((f): f is FeaturePage => !!f);
+const more = FEATURE_PAGES.filter(
+  (f) => f.slug !== feature.slug && !feature.pairsWith.includes(f.slug),
+)
+  .sort((a, b) => {
+    const ac = featureCategory(a) === cat ? 0 : 1;
+    const bc = featureCategory(b) === cat ? 0 : 1;
+    return ac - bc;
+  })
+  .slice(0, 4);
+const moreHeading = cat === "community" ? "More community tools" : "More defences";
+
+const streamLines =
+  visual.mock === "stream"
+    ? [
+        { t: "12:04:01", m: "invite resolved → foreign guild", s: "block" },
+        { t: "12:04:01", m: "message deleted · strike +1", s: "ok" },
+        { t: "12:04:08", m: "burst window trip (3 channels)", s: "warn" },
+        { t: "12:04:08", m: "bulk cleanup · 14 messages", s: "ok" },
+      ]
+    : [];
+---
+
+<Base title={feature.title} description={feature.description} bodyClass="is-feature">
+  <article
+    class:list={[
+      "feat",
+      `feat--theme-${visual.theme}`,
+      `feat--layout-${visual.layout}`,
+      `feat--mock-${visual.mock}`,
+      `feat--cat-${cat}`,
+    ]}
+  >
+    <div class="feat-hero wrap">
+      <p class="feat-crumb feat-reveal">
+        <a href="/">Home</a>
+        <span aria-hidden="true"> / </span>
+        <a href="/features">Features</a>
+        <span aria-hidden="true"> / </span>
+        <span>{feature.title}</span>
+      </p>
+      <div class="feat-hero-grid">
+        <div class="feat-hero-copy feat-reveal" style="--d: 1">
+          <p class="feat-kicker">{FEATURE_CATEGORY_LABEL[cat]}</p>
+          <p class="feat-icon" aria-hidden="true">{feature.icon}</p>
+          <h1>{feature.title}</h1>
+          <p class="feat-lead">{feature.lead}</p>
+          <div class="feat-cta">
+            <a class="btn btn-primary" href={SITE.dashboardUrl}>Open dashboard</a>
+            <a class="btn btn-ghost" href={docsUrl}>Setup guide</a>
+            {
+              SITE.inviteUrl && (
+                <a class="btn btn-ghost" href={SITE.inviteUrl} target="_blank" rel="noopener">
+                  Invite bot
+                </a>
+              )
+            }
+          </div>
+          <ul class="feat-highlights feat-highlights--hero">
+            {feature.highlights.map((h) => <li>{h}</li>)}
+          </ul>
+        </div>
+
+        {
+          visual.layout !== "spotlight" && (
+            <div class="feat-mock feat-reveal" style="--d: 2" aria-hidden="true">
+              <div class="feat-mock-chrome">
+                <span class="feat-mock-dot" />
+                <span class="feat-mock-dot" />
+                <span class="feat-mock-dot" />
+                <span class="feat-mock-url">app.modshield.xyz · {feature.title}</span>
+              </div>
+
+              {visual.mock === "stream" ? (
+                <div class="feat-mock-stream">
+                  <div class="feat-mock-stream-head">
+                    <span>{feature.icon} Live activity</span>
+                    <span class="feat-mock-pill">Armed</span>
+                  </div>
+                  {streamLines.map((line) => (
+                    <div class:list={["feat-mock-log", `is-${line.s}`]}>
+                      <span class="feat-mock-log-t">{line.t}</span>
+                      <span>{line.m}</span>
+                    </div>
+                  ))}
+                  <div class="feat-mock-foot">Streaming from moderation engine</div>
+                </div>
+              ) : visual.mock === "hub" ? (
+                <div class="feat-mock-hub">
+                  <div class="feat-mock-hub-badge">{feature.icon}</div>
+                  <p class="feat-mock-hub-title">{feature.title}</p>
+                  <p class="feat-mock-hub-sub">Community plugin · optional</p>
+                  <div class="feat-mock-hub-stats">
+                    {feature.highlights.slice(0, 3).map((h) => (
+                      <div class="feat-mock-hub-stat">{h}</div>
+                    ))}
+                  </div>
+                  <div class="feat-mock-foot">Off by default · enable when ready</div>
+                </div>
+              ) : (
+                <div class="feat-mock-body">
+                  <div class="feat-mock-side">
+                    <div class="feat-mock-side-item">Servers</div>
+                    <div class="feat-mock-side-item is-on">{feature.title}</div>
+                    <div class="feat-mock-side-item">Cases</div>
+                    <div class="feat-mock-side-item">Team</div>
+                  </div>
+                  <div class="feat-mock-main">
+                    <div class="feat-mock-row">
+                      <span>
+                        {feature.icon} {feature.title}
+                      </span>
+                      <span class="feat-mock-pill">Enabled</span>
+                    </div>
+                    {feature.youControl.slice(0, 4).map((item) => (
+                      <div class="feat-mock-setting">
+                        <span>{item}</span>
+                        <span class="feat-mock-toggle" />
+                      </div>
+                    ))}
+                    <div class="feat-mock-foot">Changes apply immediately · no restart</div>
+                  </div>
+                </div>
+              )}
+            </div>
+          )
+        }
+
+        {
+          visual.layout === "spotlight" && (
+            <div class="feat-spotlight feat-reveal" style="--d: 2" aria-hidden="true">
+              <div class="feat-spotlight-orb">{feature.icon}</div>
+              <ul class="feat-spotlight-list">
+                {feature.highlights.map((h) => (
+                  <li>{h}</li>
+                ))}
+              </ul>
+            </div>
+          )
+        }
+      </div>
+    </div>
+
+    <div class="feat-body wrap">
+      <div class="feat-layout">
+        <div class="feat-primary">
+          <section class="feat-block feat-reveal" style="--d: 3">
+            <h2 class="feat-block-title">Why teams turn it on</h2>
+            <div class="feat-benefits">
+              {
+                feature.benefits.map((b, i) => (
+                  <div class="feat-benefit" style={`--i: ${i}`}>
+                    <h3>{b.title}</h3>
+                    <p>{b.body}</p>
+                  </div>
+                ))
+              }
+            </div>
+          </section>
+
+          <section class="feat-block feat-reveal" style="--d: 4">
+            <h2 class="feat-block-title">How it works</h2>
+            <ol class="feat-steps">
+              {
+                feature.howItWorks.map((step, i) => (
+                  <li class="feat-step" style={`--i: ${i}`}>
+                    <span class="feat-step-num" aria-hidden="true">
+                      {i + 1}
+                    </span>
+                    <div>
+                      <h3>{step.title}</h3>
+                      <p>{step.body}</p>
+                    </div>
+                  </li>
+                ))
+              }
+            </ol>
+          </section>
+
+          <section class="feat-block feat-reveal" style="--d: 5">
+            <h2 class="feat-block-title">Real situations</h2>
+            <div class="feat-scenarios">
+              {
+                feature.scenarios.map((s, i) => (
+                  <div class="feat-scenario" style={`--i: ${i}`}>
+                    <h3>{s.title}</h3>
+                    <p>{s.body}</p>
+                  </div>
+                ))
+              }
+            </div>
+          </section>
+
+          <section class="feat-block feat-reveal" style="--d: 6">
+            <h2 class="feat-block-title">FAQ</h2>
+            <div class="feat-faq" data-feat-faq>
+              {
+                feature.faq.map((item) => (
+                  <details class="feat-faq-item">
+                    <summary>
+                      <span class="feat-faq-q">{item.q}</span>
+                      <span class="feat-faq-chev" aria-hidden="true" />
+                    </summary>
+                    <div class="feat-faq-panel">
+                      <div class="feat-faq-panel-inner">
+                        <p>{item.a}</p>
+                      </div>
+                    </div>
+                  </details>
+                ))
+              }
+            </div>
+          </section>
+        </div>
+
+        <aside class="feat-aside feat-reveal" style="--d: 4">
+          <div class="feat-aside-card">
+            <h2>You control</h2>
+            <ul>
+              {feature.youControl.map((item) => <li>{item}</li>)}
+            </ul>
+            <p class="feat-aside-note">
+              Exact knobs, slash commands, and edge cases live in the
+              <a href={docsUrl}>setup guide</a>.
+            </p>
+          </div>
+
+          <div class="feat-aside-card">
+            <h2>Platforms</h2>
+            <p>{feature.platforms}</p>
+          </div>
+
+          <div class="feat-aside-card feat-aside-card--accent">
+            <h2>Ready to configure?</h2>
+            <p>Dashboard toggles and slash commands — step by step.</p>
+            <a class="btn btn-primary btn-sm" href={docsUrl}>Open setup guide →</a>
+            <a class="btn btn-ghost btn-sm" href={SITE.dashboardUrl}>Open dashboard</a>
+          </div>
+
+          {
+            related.length > 0 && (
+              <div class="feat-aside-card">
+                <h2>Pairs well with</h2>
+                <ul class="feat-related">
+                  {related.map((f) => (
+                    <li>
+                      <a href={featureHref(f.slug)}>
+                        <span aria-hidden="true">{f.icon}</span> {f.title}
+                      </a>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )
+          }
+        </aside>
+      </div>
+    </div>
+
+    {
+      more.length > 0 && (
+        <div class="feat-more wrap feat-reveal" style="--d: 7">
+          <h2>{moreHeading}</h2>
+          <div class="feat-more-grid">
+            {more.map((f) => (
+              <a class="feat-more-card" href={featureHref(f.slug)}>
+                <span class="ico" aria-hidden="true">
+                  {f.icon}
+                </span>
+                <span class="feat-more-title">{f.title}</span>
+                <span class="feat-more-desc">{f.description}</span>
+              </a>
+            ))}
+          </div>
+          <p class="feat-more-all">
+            <a href="/features">All feature overviews</a>
+            · <a href="/docs">Documentation</a>
+          </p>
+        </div>
+      )
+    }
+  </article>
+
+  <script is:inline>
+    (function () {
+      // Smooth open/close for FAQ: animate grid-template-rows; keep one open optional.
+      document.querySelectorAll("[data-feat-faq]").forEach(function (root) {
+        root.querySelectorAll("details.feat-faq-item").forEach(function (d) {
+          var panel = d.querySelector(".feat-faq-panel");
+          if (!panel) return;
+
+          function setOpen(open) {
+            if (open) {
+              d.setAttribute("open", "");
+              // force reflow then expand
+              panel.style.gridTemplateRows = "0fr";
+              requestAnimationFrame(function () {
+                panel.style.gridTemplateRows = "1fr";
+              });
+            } else {
+              panel.style.gridTemplateRows = "0fr";
+              var done = function (e) {
+                if (e.propertyName !== "grid-template-rows") return;
+                panel.removeEventListener("transitionend", done);
+                d.removeAttribute("open");
+              };
+              panel.addEventListener("transitionend", done);
+              // fallback if transitionend missed
+              setTimeout(function () {
+                if (!d.hasAttribute("open")) return;
+                if (panel.style.gridTemplateRows === "0fr") d.removeAttribute("open");
+              }, 400);
+            }
+          }
+
+          // Start closed panels at 0fr
+          if (!d.open) panel.style.gridTemplateRows = "0fr";
+          else panel.style.gridTemplateRows = "1fr";
+
+          d.addEventListener("click", function (e) {
+            var sum = d.querySelector("summary");
+            if (!sum || !sum.contains(e.target)) return;
+            e.preventDefault();
+            var willOpen = !d.hasAttribute("open");
+            // Accordion: close siblings
+            if (willOpen) {
+              root.querySelectorAll("details.feat-faq-item[open]").forEach(function (other) {
+                if (other !== d) {
+                  var op = other.querySelector(".feat-faq-panel");
+                  if (op) {
+                    op.style.gridTemplateRows = "0fr";
+                    setTimeout(function () {
+                      other.removeAttribute("open");
+                    }, 280);
+                  } else other.removeAttribute("open");
+                }
+              });
+            }
+            setOpen(willOpen);
+          });
+        });
+      });
+    })();
+  </script>
+</Base>

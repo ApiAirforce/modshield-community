@@ -1,0 +1,17 @@
+---
+import Base from "../../layouts/Base.astro";
+import Landing from "../../components/Landing.astro";
+import { NON_DEFAULT_LOCALES } from "../../i18n/config";
+
+// One static page per non-default locale: /de/, /fr/, /es/, … The default (en)
+// lives at / via pages/index.astro.
+export function getStaticPaths() {
+  return NON_DEFAULT_LOCALES.map((l) => ({ params: { lang: l.code } }));
+}
+
+const { lang } = Astro.params;
+---
+
+<Base lang={lang} localized={true} path="">
+  <Landing lang={lang} />
+</Base>

@@ -1,0 +1,16 @@
+---
+import FeatureLayout from "../../layouts/FeatureLayout.astro";
+import { allFeatureSlugs, getFeaturePage } from "../../content/features";
+
+export function getStaticPaths() {
+  return allFeatureSlugs().map((slug) => ({ params: { slug } }));
+}
+
+const slug = Astro.params.slug ?? "";
+const feature = getFeaturePage(slug);
+if (!feature) {
+  return Astro.redirect("/features");
+}
+---
+
+<FeatureLayout feature={feature} />

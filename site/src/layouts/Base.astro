@@ -1,0 +1,199 @@
+---
+import { SITE } from "../consts";
+import { t, tw } from "../i18n/ui";
+import { LOCALES, DEFAULT_LOCALE, localeMeta, localeHref } from "../i18n/config";
+import ThemePicker from "../components/ThemePicker.astro";
+import "../styles/global.css";
+
+interface Props {
+  title?: string;
+  description?: string;
+  /** Active locale. Legal/docs pages stay English. */
+  lang?: string;
+  /** True on pages that exist in every locale (the landing) — enables the
+   *  language switcher + hreflang alternates. Legal/docs are English-only. */
+  localized?: boolean;
+  /** Locale-relative path for building alternates/switcher targets ("" = home). */
+  path?: string;
+  /** Extra body class (e.g. docs layout alignment). */
+  bodyClass?: string;
+}
+
+const { title, description, lang = DEFAULT_LOCALE, localized = false, path = "", bodyClass = "" } = Astro.props;
+const c = t(lang);
+const skipLabel = tw(lang).skip;
+const meta = localeMeta(lang);
+const desc = description ?? SITE.description;
+const pageTitle = title ? `${title} — ${SITE.name}` : `${SITE.name} — ${SITE.tagline}`;
+const canonical = new URL(Astro.url.pathname, Astro.site ?? SITE.domain).href;
+// Social cards need an ABSOLUTE image URL — regenerate from tools/og-card.html.
+const ogImage = new URL("/og.png", Astro.site ?? SITE.domain).href;
+
+// hreflang alternates (localized pages only): one per locale + x-default → en.
+const origin = (Astro.site ?? new URL(SITE.domain)).origin;
+const alternates = localized
+  ? LOCALES.map((l) => ({ code: l.code, href: new URL(localeHref(l.code, path), origin).href }))
+  : [];
+
+// Section links always target the marketing landing (localized when applicable).
+const landingRoot = localized ? localeHref(lang) : "/";
+const hash = (id: string) =>
+  landingRoot === "/" ? `/#${id}` : `${landingRoot}/#${id}`;
+const nav = [
+  // Product catalog (overviews); landing still has #features for the card grid.
+  { href: "/features", label: c.nav.features },
+  { href: hash("how"), label: c.nav.how },
+  { href: hash("platform"), label: c.nav.platform },
+  { href: hash("pricing"), label: c.nav.pricing },
+  { href: "/docs", label: c.nav.docs ?? c.nav.api },
+  { href: "/contact", label: "Contact" },
+  { href: hash("faq"), label: c.nav.faq },
+];
+
+const jsonLd = {
+  "@context": "https://schema.org",
+  "@type": "SoftwareApplication",
+  name: SITE.name,
+  applicationCategory: "CommunicationApplication",
+  operatingSystem: "Web",
+  description: SITE.description,
+  url: SITE.domain,
+};
+const homeHref = localized ? localeHref(lang) : "/";
+---
+
+<!doctype html>
+<html lang={lang} dir={meta.dir}>
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="canonical" href={canonical} />
+    <title>{pageTitle}</title>
+    <meta name="description" content={desc} />
+
+    {alternates.map((a) => <link rel="alternate" hreflang={a.code} href={a.href} />)}
+    {localized && <link rel="alternate" hreflang="x-default" href={new URL(localeHref(DEFAULT_LOCALE, path), origin).href} />}
+
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content={SITE.name} />
+    <meta property="og:title" content={pageTitle} />
+    <meta property="og:description" content={desc} />
+    <meta property="og:url" content={canonical} />
+    <meta property="og:image" content={ogImage} />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content={pageTitle} />
+    <meta name="twitter:description" content={desc} />
+    <meta name="twitter:image" content={ogImage} />
+
+    <meta name="theme-color" content="#1a1b1e" id="meta-theme-color" />
+    <script type="application/ld+json" set:html={JSON.stringify(jsonLd)} is:inline />
+    <!-- FOUC-safe theme boot before CSS paint (same storage key as dashboards). -->
+    <script is:inline>
+      (function () {
+        try {
+          var KEY = "modshield_ui_theme";
+          var raw = localStorage.getItem(KEY);
+          var id = "midnight";
+          if (raw) {
+            var s = JSON.parse(raw);
+            if (s && s.presetId) id = s.presetId;
+            if (s && s.mode === "custom") id = s.presetId || "custom";
+          }
+          document.documentElement.dataset.theme = id;
+        } catch (e) {
+          document.documentElement.dataset.theme = "midnight";
+        }
+      })();
+    </script>
+    <script src="/theme.js" defer></script>
+    <script is:inline>
+      window.addEventListener("DOMContentLoaded", function () {
+        if (window.ModshieldTheme) {
+          var r = window.ModshieldTheme.bootstrap();
+          var m = document.getElementById("meta-theme-color");
+          if (m && r && r.colors && r.colors.bg) m.setAttribute("content", r.colors.bg);
+        }
+      });
+    </script>
+  </head>
+
+  <body class:list={[bodyClass || undefined]}>
+    <a class="skip-link" href="#main">{skipLabel}</a>
+    <header class="nav">
+      <div class="wrap nav-in">
+        <a class="brand" href={homeHref}>
+          <svg class="brand-mark" viewBox="0 0 32 32" width="24" height="24" aria-hidden="true">
+            <path d="M16 3.5 6 7.4v7.7c0 6.1 4.1 11.7 10 13.4 5.9-1.7 10-7.3 10-13.4V7.4z" fill="var(--accent)" />
+            <path d="M11.4 16.1l3.2 3.3 6.1-6.6" fill="none" stroke="var(--accent-fg, #fff)" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+          <span>{SITE.name}</span>
+        </a>
+        <nav class="nav-links" aria-label="Primary">
+          {nav.map((item) => <a href={item.href}>{item.label}</a>)}
+          {localized && (
+            <details class="lang">
+              <summary aria-label="Language">
+                <span class="lang-flag" aria-hidden="true">{meta.flag}</span>
+                <span>{meta.label}</span>
+              </summary>
+              <div class="lang-panel">
+                {LOCALES.map((l) => (
+                  <a
+                    href={localeHref(l.code, path)}
+                    lang={l.code}
+                    dir={l.dir}
+                    aria-current={l.code === lang ? "true" : undefined}
+                  >
+                    <span class="lang-flag" aria-hidden="true">{l.flag}</span>
+                    <span>{l.label}</span>
+                  </a>
+                ))}
+              </div>
+            </details>
+          )}
+          <ThemePicker />
+          <a class="btn btn-primary btn-sm" href={SITE.dashboardUrl}>{c.nav.openDashboard}</a>
+        </nav>
+
+        <!-- Mobile: a <details> disclosure — a real menu with zero JavaScript. -->
+        <details class="menu">
+          <summary aria-label="Open menu"><span aria-hidden="true">☰</span></summary>
+          <nav class="menu-panel" aria-label="Primary (mobile)">
+            {nav.map((item) => <a href={item.href}>{item.label}</a>)}
+            {localized && LOCALES.map((l) => (
+              <a href={localeHref(l.code, path)} lang={l.code} dir={l.dir} class="menu-lang">
+                <span class="lang-flag" aria-hidden="true">{l.flag}</span>
+                <span>{l.label}</span>
+              </a>
+            ))}
+            <div class="menu-theme"><ThemePicker /></div>
+            <a class="btn btn-primary btn-sm" href={SITE.dashboardUrl}>{c.nav.openDashboard}</a>
+          </nav>
+        </details>
+      </div>
+    </header>
+
+    <main id="main" tabindex="-1">
+      <slot />
+    </main>
+
+    <footer>
+      <div class="wrap foot-in">
+        <span>© {new Date().getFullYear()} {SITE.name} · {SITE.tagline}</span>
+        <nav class="foot-links" aria-label="Footer">
+          <a href="/features">{c.footer.features}</a>
+          <a href="/docs">{c.nav.docs ?? c.nav.api}</a>
+          <a href={`${homeHref === "/" ? "" : homeHref}/#pricing`}>{c.footer.pricing}</a>
+          <a href="/terms">{c.footer.terms}</a>
+          <a href="/privacy">{c.footer.privacy}</a>
+          {SITE.contactUrl && <a href={SITE.contactUrl} rel="noopener">{c.footer.contact}</a>}
+          <a href={SITE.dashboardUrl}>{c.footer.dashboard}</a>
+          <a href="https://github.com/ApiAirforce/modshield-community">GitHub</a>
+        </nav>
+      </div>
+    </footer>
+  </body>
+</html>

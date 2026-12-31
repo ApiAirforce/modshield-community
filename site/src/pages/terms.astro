@@ -1,0 +1,161 @@
+---
+import Base from "../layouts/Base.astro";
+import { SITE, LEGAL } from "../consts";
+---
+
+<Base
+  title="Terms of Service"
+  description={`The terms governing your use of ${SITE.name}, a hosted moderation service for Discord and Telegram operated by ${LEGAL.company}.`}
+>
+  <section style="border-top:0">
+    <div class="wrap prose">
+      <h1 style="font-size:38px;margin-bottom:6px">Terms of Service</h1>
+      <p class="upd">Last updated: {import.meta.env.PUBLIC_TERMS_UPDATED || "31 December 2026"}</p>
+
+      <h2>1. Overview of the service</h2>
+      <p>
+        {SITE.name} is a hosted moderation service for Discord servers and Telegram groups, operated by{" "}
+        <strong>{LEGAL.company}</strong>. It provides automated moderation (link and invite filtering,
+        flood and raid protection, content filtering, quarantine, anti-nuke and optional AI moderation)
+        and a web dashboard to configure it. These Terms govern your access to and use of the bot, the
+        dashboard and related services (together, the “Service”).
+      </p>
+      <p>
+        The Service is offered with a free plan and optional paid Premium plans. Published list prices
+        are <strong>$2.99 per month</strong> or <strong>$29.99 per year</strong> for Premium. Checkout
+        may not be live yet — when paid plans become available for purchase, the pricing and billing
+        terms shown at checkout form part of these Terms.
+      </p>
+
+      <h2>2. Eligibility</h2>
+      <p>
+        You must be at least 18 years old, or have the consent of a legal guardian, to use the Service.
+        You must also comply with the terms of the platforms you use it on — Discord's Terms of Service
+        and Community Guidelines, and Telegram's Terms of Service. Using the Service where it is
+        prohibited by law is not permitted.
+      </p>
+
+      <h2>3. Your account and security</h2>
+      <p>An account is required to use the dashboard. You agree to:</p>
+      <ul>
+        <li>provide accurate information when registering;</li>
+        <li>keep your credentials and linked platform accounts secure;</li>
+        <li>be responsible for everything done under your account or by a member you invite;</li>
+        <li>notify us at <a href={`mailto:${LEGAL.supportEmail}`}>{LEGAL.supportEmail}</a> if you suspect unauthorised access.</li>
+      </ul>
+
+      <h2>4. You are responsible for how you configure it</h2>
+      <p>
+        This is the most important term on this page. The Service acts <strong>on your instructions</strong>:
+        it deletes messages, applies timeouts, quarantines members, and can kick or ban them, according to
+        the filters, thresholds and policies <em>you</em> enable for <em>your</em> server.
+      </p>
+      <ul>
+        <li>You decide which filters run, how strict they are, and what action they take.</li>
+        <li>You are responsible for moderation outcomes on your server, including false positives.</li>
+        <li>You are responsible for telling your members that automated moderation is in use, where the law
+          in your jurisdiction requires it.</li>
+        <li>Only enable the Service on servers or groups you are authorised to administer.</li>
+      </ul>
+      <p>
+        Automated moderation is imperfect by nature. We build for safe failure — uncertain cases fail in
+        the harmless direction, and actions such as quarantine are reversible — but we do not warrant that
+        the Service will catch every violation, or that it will never act on a message it should have left
+        alone.
+      </p>
+
+      <h2>5. Acceptable use</h2>
+      <p>You agree not to use the Service to:</p>
+      <ul>
+        <li>break the law, or facilitate illegal activity;</li>
+        <li>harass, target or surveil individuals or groups;</li>
+        <li>infringe intellectual property rights;</li>
+        <li>gain unauthorised access to the Service, other users' data, or the servers it runs on;</li>
+        <li>probe, scan, overload or otherwise interfere with the Service or its infrastructure;</li>
+        <li>resell access to the hosted Service without written permission.</li>
+      </ul>
+      <p>Misuse may lead to immediate suspension or termination without notice.</p>
+
+      <h2>6. Plans and payments</h2>
+      <p>
+        <strong>Free</strong> includes the core hosted moderation features described on the Service
+        website, at no charge. <strong>Premium</strong> is an optional paid plan at{" "}
+        <strong>$2.99/month</strong> or <strong>$29.99/year</strong> (USD), with the benefits listed on
+        the pricing page at the time of purchase (for example higher AI budgets, higher limits, and
+        priority support). Feature details may change; the checkout page is authoritative for what you buy.
+      </p>
+      <p>
+        When checkout is enabled, paid plans are billed through our payment provider, which acts as
+        merchant of record and handles billing enquiries and refunds. Subscriptions renew automatically
+        until cancelled, and you can cancel at any time with effect from the end of the current billing
+        period. Any refund policy in force at the time of purchase applies. Until checkout is enabled,
+        you may use the free plan without a payment method.
+      </p>
+
+      <h2>7. Availability and changes</h2>
+      <p>
+        We aim to keep the Service available with minimal downtime, but we do not guarantee uninterrupted
+        access. We may add, change, suspend or withdraw features at any time. We may also impose reasonable
+        usage limits to keep the Service stable and fair for everyone.
+      </p>
+
+      <h2>8. Data and privacy</h2>
+      <p>
+        Running a moderation bot means processing messages. What we process, why, how long we keep it, and
+        what happens when AI moderation is enabled, is set out in our <a href="/privacy">Privacy Policy</a>,
+        which forms part of these Terms. Please read it — it is short and specific.
+      </p>
+
+      <h2>9. Intellectual property</h2>
+      <p>
+        The ModShield source code is available under the{" "}
+        <a href="https://github.com/ApiAirforce/modshield-community/blob/main/LICENSE">MIT License</a>.
+        These terms govern the hosted Service. They do not limit your rights under the MIT License.
+        Running your own copy requires your own platform accounts and credentials.
+      </p>
+
+      <h2>10. Limitation of liability</h2>
+      <p>To the fullest extent permitted by law, {LEGAL.company} is not liable for:</p>
+      <ul>
+        <li>moderation outcomes resulting from the configuration you chose, including false positives and
+          false negatives;</li>
+        <li>service unavailability, downtime, or delays;</li>
+        <li>loss or corruption of data;</li>
+        <li>acts, errors or outages of third parties, including Discord, Telegram and any AI provider;</li>
+        <li>indirect, incidental or consequential damages, or loss of profits, goodwill or community.</li>
+      </ul>
+      <p>
+        The Service is provided “as is” and “as available”, without warranties of any kind, express or
+        implied, to the extent permitted by law.
+      </p>
+
+      <h2>11. Termination</h2>
+      <p>
+        You may stop using the Service at any time by removing the bot from your server or group and
+        closing your account. We may suspend or terminate access for violations of these Terms, suspected
+        abuse or fraud, or where required for legal compliance.
+      </p>
+
+      <h2>12. Changes to these Terms</h2>
+      <p>
+        We may update these Terms to reflect changes to the Service, the law, or our practices. Material
+        changes will be communicated as required by applicable law. Continuing to use the Service after a
+        change takes effect means you accept the updated Terms.
+      </p>
+
+      <h2>13. Governing law</h2>
+      <p>
+        These Terms are governed by the laws of the {LEGAL.jurisdiction}, without regard to its conflict of
+        law principles.
+      </p>
+
+      <h2>14. Contact</h2>
+      <p>Questions about these Terms:</p>
+      <address>
+        <strong>{LEGAL.company}</strong><br />
+        {LEGAL.addressLines.map((l) => (<>{l}<br /></>))}
+        <a href={`mailto:${LEGAL.supportEmail}`}>{LEGAL.supportEmail}</a>
+      </address>
+    </div>
+  </section>
+</Base>

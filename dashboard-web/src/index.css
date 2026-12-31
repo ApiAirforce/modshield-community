@@ -1,0 +1,106 @@
+@import "tailwindcss";
+@import "./theme-presets.css";
+
+/* Defaults = midnight. Runtime overrides via ModshieldTheme / data-theme. */
+:root,
+html[data-theme="midnight"] {
+  --bg: #1a1b1e;
+  --bg-soft: #1e1f22;
+  --panel: #2b2d31;
+  --panel2: #313338;
+  --line: #3f4147;
+  --text: #e6e8ea;
+  --muted: #969ba3;
+  --accent: #5865f2;
+  --accent-hover: #4752c4;
+  --accent-fg: #ffffff;
+  --green: #3ba55d;
+  --red: #e2555a;
+  --warning: #f0b232;
+  --ring: #5865f2;
+  --nav-bg: rgba(26, 27, 30, 0.88);
+  --shadow-rgb: 0, 0, 0;
+  --radius: 0.5rem;
+  --radius-sm: calc(var(--radius) - 4px);
+  --radius-md: calc(var(--radius) - 2px);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) + 4px);
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 24px;
+  --section-y: 76px;
+  --card-pad-y: 22px;
+  --card-pad-x: 24px;
+  --grid-gap: 18px;
+  --control-py: 11px;
+  --control-px: 20px;
+  --nav-h: 62px;
+  --content-pad-x: 24px;
+
+  /* shadcn-compatible aliases (hex, not HSL components) */
+  --background: var(--bg);
+  --foreground: var(--text);
+  --card: var(--panel);
+  --card-foreground: var(--text);
+  --popover: var(--panel);
+  --popover-foreground: var(--text);
+  --primary: var(--accent);
+  --primary-foreground: var(--accent-fg);
+  --secondary: var(--panel2);
+  --secondary-foreground: var(--text);
+  --muted-foreground: var(--muted);
+  --accent-foreground: var(--text);
+  --destructive: var(--red);
+  --destructive-foreground: #ffffff;
+  --border: var(--line);
+  --input: var(--line);
+}
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--secondary);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--secondary);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --radius-sm: calc(var(--radius) - 4px);
+  --radius-md: calc(var(--radius) - 2px);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) + 4px);
+}
+
+@layer base {
+  * {
+    @apply border-border;
+  }
+  html {
+    color-scheme: dark;
+  }
+  html[data-color-scheme="light"] {
+    color-scheme: light;
+  }
+  body {
+    @apply bg-background text-foreground antialiased;
+    margin: 0;
+    min-height: 100vh;
+    font-family: "gg sans", "Segoe UI", system-ui, sans-serif;
+  }
+  #root {
+    min-height: 100vh;
+  }
+}

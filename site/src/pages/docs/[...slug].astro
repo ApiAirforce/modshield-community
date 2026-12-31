@@ -1,0 +1,57 @@
+---
+import DocsLayout from "../../layouts/DocsLayout.astro";
+import { allDocSlugs, findDocNav } from "../../content/docs-nav";
+import { getDocPage } from "../../content/docs-pages";
+import { FEATURE_PAGES, featureHref } from "../../content/features";
+import { SITE } from "../../consts";
+
+export function getStaticPaths() {
+  return allDocSlugs()
+    .filter((s) => s !== "")
+    .map((slug) => ({ params: { slug } }));
+}
+
+const slug = Astro.params.slug ?? "";
+const page = getDocPage(slug);
+if (!page) {
+  return Astro.redirect("/docs");
+}
+const nav = findDocNav(slug);
+const product = FEATURE_PAGES.find((f) => f.docsSlug === slug);
+---
+
+<DocsLayout slug={slug} title={page.title} description={page.description}>
+  <p class="docs-crumb">
+    <a href="/">Home</a> /
+    <a href="/docs">Docs</a> /
+    <span>{nav?.title || page.title}</span>
+  </p>
+  <h1>{page.title}</h1>
+  <p class="docs-lead">{page.description}</p>
+  {
+    product && (
+      <p class="docs-product-link">
+        Product overview: <a href={featureHref(product.slug)}>{product.title}</a>
+        — why it exists. This page is the setup guide.
+      </p>
+    )
+  }
+  {
+    page.sections.map((s) => (
+      <section>
+        <h2 id={s.h.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "")}>{s.h}</h2>
+        <Fragment set:html={s.html} />
+      </section>
+    ))
+  }
+  <p class="docs-foot">
+    <a href="/docs">← All docs</a>
+    {product && (
+      <>
+        {" "}
+        · <a href={featureHref(product.slug)}>Product overview</a>
+      </>
+    )}
+    · <a href={SITE.dashboardUrl}>Dashboard</a>
+  </p>
+</DocsLayout>

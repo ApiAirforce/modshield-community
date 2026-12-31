@@ -1,0 +1,64 @@
+# Ticket queue status — setup
+
+Optional add-on to Tickets. Each open ticket gets a queue status and can be
+moved into a category per status. Off by default; existing ticket settings keep
+working unchanged.
+
+| Status | Entered when |
+|--------|--------------|
+| Waiting for Team | Ticket is created, or the opener replies |
+| Waiting for User | Ticket staff post a public reply |
+| Waiting for Owner | Only via `!ticket status owner` by authorized staff |
+
+Waiting for Owner is sticky: normal messages never leave it. Only authorized
+staff can move a ticket out of it with `!ticket status team|user`.
+
+Not counted: bots, webhooks, system messages, members who are neither the
+opener nor staff, messages with ignored prefixes (`//` by default),
+commands (messages starting with `!`), removed messages and closed tickets.
+The queue status is separate from claim / close.
+
+## Setup
+
+1. Create one category per status you want to route (any you skip simply
+   aren't moved). Give the bot **Manage Channels** there.
+2. In the React dashboard, open the server settings, select Tickets and
+   enable **Route tickets by next reply**. Choose distinct Discord categories
+   and the roles allowed to escalate. Save the settings.
+3. In the classic editor, use the queue JSON field instead. Enter the object
+   inside `queue`. In the full tickets configuration the block looks like this:
+
+```json
+"queue": {
+  "enabled": true,
+  "team_category_id": "<category id>",
+  "user_category_id": "<category id>",
+  "owner_category_id": "<category id>",
+  "staff_role_ids": ["<role id>"],
+  "escalation_role_ids": ["<role id>"],
+  "move_priority_tickets": false,
+  "internal_prefixes": ["//"]
+}
+```
+
+- **Staff** = `staff_role_ids` + the ticket support role(s) + the server owner.
+- **Escalation** (into/out of Waiting for Owner) = `escalation_role_ids` + the
+  server owner. Empty list = server owner only.
+- Tickets opened under a priority rule with its own category stay in that
+  category unless `move_priority_tickets` is `true` (status is still tracked).
+- Categories must belong to the same server; otherwise the ticket is not
+  moved and status is not changed.
+
+Ignoring a prefix affects routing only. Messages remain visible to the channel.
+
+## Commands (in a ticket channel, staff only)
+
+- `!ticket status` — show the current status
+- `!ticket status team|user|owner` — set the status manually
+
+## Notes
+
+- Moving a ticket only changes its category. Channel permissions are never
+  changed or synced with the category.
+- Tickets opened before the queue was enabled are not moved automatically.
+  Staff can start tracking one with `!ticket status …`.

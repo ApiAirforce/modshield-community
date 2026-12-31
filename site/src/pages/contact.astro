@@ -1,0 +1,272 @@
+---
+import Base from "../layouts/Base.astro";
+import { SITE, LEGAL } from "../consts";
+
+const dashboardOrigin = SITE.dashboardUrl.replace(/\/$/, "");
+const apiBase = dashboardOrigin; // public leads on dashboard host
+const useCases = [
+  { value: "reselling", label: "Reselling / white-label for clients" },
+  { value: "community_platform", label: "Community platform (Discord / Telegram / Slack)" },
+  { value: "white_label", label: "White-label ModShield" },
+  { value: "volume", label: "High volume / many servers" },
+  { value: "agency", label: "Agency / multi-client ops" },
+  { value: "other", label: "Other / custom" },
+];
+---
+
+<Base
+  title="Contact — Enterprise & business"
+  description="Tell us about your community or platform. Custom plans, routing, and high-volume ModShield."
+>
+  <section class="hero" style="border-top:0;padding-bottom:2rem">
+    <div class="wrap narrow">
+      <span class="eyebrow">Business</span>
+      <h1>Talk to us about <span class="grad">custom ModShield</span></h1>
+      <p class="sub">
+        Reselling, white-label, high volume, or special routing needs — send a short brief and we’ll
+        reply within about two business days.
+      </p>
+    </div>
+  </section>
+
+  <section style="padding-bottom:4rem">
+    <div class="wrap narrow">
+      <div class="contact-card" id="contact-root">
+        <div class="contact-head">
+          <div>
+            <h2>Contact form</h2>
+            <p class="muted">No spam. Used only to respond to your inquiry.</p>
+          </div>
+          <span class="sla">~2 business days</span>
+        </div>
+
+        <form id="lead-form" class="contact-form" novalidate>
+          <!-- honeypot -->
+          <input
+            type="text"
+            name="website_url"
+            id="website_url"
+            tabindex="-1"
+            autocomplete="off"
+            class="hp"
+            aria-hidden="true"
+          />
+
+          <div class="row2">
+            <label>
+              Company / organization *
+              <input name="company" required maxlength="200" placeholder="Acme Communities Ltd" />
+            </label>
+            <label>
+              Your name
+              <input name="contact_name" maxlength="120" placeholder="Alex Rivera" />
+            </label>
+          </div>
+
+          <div class="row2">
+            <label>
+              Work email *
+              <input name="email" type="email" required maxlength="320" placeholder="you@company.com" />
+            </label>
+            <label>
+              Phone / WhatsApp
+              <input name="phone" maxlength="40" placeholder="+1 …" />
+            </label>
+          </div>
+
+          <div class="row2">
+            <label>
+              Website
+              <input name="website" type="url" maxlength="500" placeholder="https://" />
+            </label>
+            <label>
+              Expected volume
+              <input name="expected_volume" maxlength="120" placeholder="e.g. 50–200 servers" />
+            </label>
+          </div>
+
+          <label>
+            Use case *
+            <select name="use_case" required>
+              {useCases.map((u) => <option value={u.value}>{u.label}</option>)}
+            </select>
+          </label>
+
+          <label>
+            Message *
+            <textarea
+              name="message"
+              required
+              minlength="40"
+              maxlength="5000"
+              rows="6"
+              placeholder="What are you building, which platforms, and what would a custom plan need to include?"
+            ></textarea>
+          </label>
+
+          <p class="fineprint">
+            By submitting you agree we may email you about this inquiry. See our
+            <a href="/privacy">Privacy</a>. Support: {LEGAL.supportEmail}.
+          </p>
+
+          <button type="submit" class="btn btn-primary" id="lead-submit">Send message</button>
+          <p class="form-status" id="lead-status" hidden></p>
+        </form>
+
+        <div id="lead-success" class="success-card" hidden>
+          <h2>Thanks — we got it.</h2>
+          <p class="muted">
+            We’ll review your note and get back to the email you provided. Reference ID:
+            <code id="lead-id"></code>
+          </p>
+          <a class="btn btn-ghost" href="/">Back home</a>
+        </div>
+      </div>
+    </div>
+  </section>
+</Base>
+
+<style>
+  .narrow {
+    max-width: 640px;
+  }
+  .contact-card {
+    border: 1px solid var(--line, #2a2d35);
+    border-radius: 16px;
+    padding: 1.5rem 1.6rem 1.75rem;
+    background: var(--panel, #14161c);
+  }
+  .contact-head {
+    display: flex;
+    justify-content: space-between;
+    gap: 1rem;
+    margin-bottom: 1.25rem;
+  }
+  .contact-head h2 {
+    margin: 0 0 0.25rem;
+    font-size: 1.35rem;
+  }
+  .muted {
+    color: var(--muted, #9aa3b2);
+    font-size: 0.92rem;
+    margin: 0;
+  }
+  .sla {
+    font-size: 0.7rem;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    font-weight: 700;
+    color: #34d399;
+    white-space: nowrap;
+  }
+  .contact-form label {
+    display: flex;
+    flex-direction: column;
+    gap: 0.35rem;
+    font-size: 0.85rem;
+    font-weight: 600;
+    margin-bottom: 0.9rem;
+  }
+  .contact-form input,
+  .contact-form select,
+  .contact-form textarea {
+    font: inherit;
+    font-weight: 400;
+    padding: 0.55rem 0.7rem;
+    border-radius: 8px;
+    border: 1px solid var(--line, #2a2d35);
+    background: var(--bg, #0c0e12);
+    color: inherit;
+  }
+  .row2 {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 0.75rem;
+  }
+  @media (max-width: 560px) {
+    .row2 {
+      grid-template-columns: 1fr;
+    }
+  }
+  .hp {
+    position: absolute;
+    left: -9999px;
+    opacity: 0;
+    height: 0;
+    width: 0;
+  }
+  .fineprint {
+    font-size: 0.78rem;
+    color: var(--muted, #9aa3b2);
+    margin: 0.5rem 0 1rem;
+  }
+  .form-status {
+    margin-top: 0.75rem;
+    font-size: 0.9rem;
+  }
+  .form-status.err {
+    color: #f87171;
+  }
+  .form-status.ok {
+    color: #34d399;
+  }
+  .success-card h2 {
+    margin-top: 0;
+  }
+</style>
+
+<script define:vars={{ apiBase }}>
+  const form = document.getElementById("lead-form");
+  const status = document.getElementById("lead-status");
+  const success = document.getElementById("lead-success");
+  const submitBtn = document.getElementById("lead-submit");
+  if (form) {
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      status.hidden = true;
+      const fd = new FormData(form);
+      const payload = {
+        company: String(fd.get("company") || "").trim(),
+        contact_name: String(fd.get("contact_name") || "").trim(),
+        email: String(fd.get("email") || "").trim(),
+        phone: String(fd.get("phone") || "").trim(),
+        website: String(fd.get("website") || "").trim(),
+        use_case: String(fd.get("use_case") || "").trim(),
+        expected_volume: String(fd.get("expected_volume") || "").trim(),
+        message: String(fd.get("message") || "").trim(),
+        website_url: String(fd.get("website_url") || "").trim(),
+      };
+      if (payload.message.length < 40) {
+        status.hidden = false;
+        status.className = "form-status err";
+        status.textContent = "Please write at least 40 characters so we can help properly.";
+        return;
+      }
+      submitBtn.disabled = true;
+      try {
+        const res = await fetch(`${apiBase}/api/public/leads`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          status.hidden = false;
+          status.className = "form-status err";
+          status.textContent = data.error || "Could not send. Try again later.";
+          submitBtn.disabled = false;
+          return;
+        }
+        form.hidden = true;
+        success.hidden = false;
+        const idEl = document.getElementById("lead-id");
+        if (idEl) idEl.textContent = data.id || "—";
+      } catch {
+        status.hidden = false;
+        status.className = "form-status err";
+        status.textContent = "Network error. Check your connection and try again.";
+        submitBtn.disabled = false;
+      }
+    });
+  }
+</script>

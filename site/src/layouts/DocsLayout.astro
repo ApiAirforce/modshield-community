@@ -1,0 +1,325 @@
+---
+import Base from "./Base.astro";
+import { DOCS_NAV, docsHref } from "../content/docs-nav";
+import { DOC_PAGES } from "../content/docs-pages";
+
+interface Props {
+  slug: string;
+  title: string;
+  description: string;
+}
+
+const { slug, title, description } = Astro.props;
+const current = slug;
+const pageMeta = DOC_PAGES[slug];
+const toc = (pageMeta?.sections ?? []).map((sec) => ({
+  id: sec.h.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, ""),
+  label: sec.h,
+}));
+
+/** Full-text index: title, description, headings, body. */
+const searchIndex = Object.entries(DOC_PAGES).map(([s, p]) => ({
+  slug: s,
+  href: docsHref(s),
+  title: p.title,
+  description: p.description,
+  headings: p.sections.map((sec) => sec.h),
+  text: p.searchText,
+}));
+const searchIndexJson = JSON.stringify(searchIndex);
+---
+
+<Base title={title} description={description} bodyClass="is-docs">
+  <div class="docs-shell">
+    <aside class="docs-sidebar" id="docs-sidebar">
+      <div class="docs-search-wrap">
+        <label class="sr-only" for="docs-search">Search docs</label>
+        <input
+          type="search"
+          id="docs-search"
+          class="docs-search"
+          placeholder="Search docs…"
+          autocomplete="off"
+          enterkeyhint="search"
+          spellcheck="false"
+        />
+        <p class="docs-search-meta" id="docs-search-meta" hidden></p>
+      </div>
+      <nav class="docs-nav" id="docs-nav" aria-label="Documentation">
+        {
+          DOCS_NAV.map((group) => (
+            <div class="docs-group" data-group>
+              <div class="docs-group-title">{group.title}</div>
+              <ul>
+                {group.items.map((item) => (
+                  <li class="docs-nav-item" data-nav-item data-slug={item.slug || ""}>
+                    <a
+                      href={docsHref(item.slug)}
+                      class:list={["docs-nav-link", { active: item.slug === current }]}
+                      aria-current={item.slug === current ? "page" : undefined}
+                    >
+                      <span class="docs-nav-label">{item.label || item.title}</span>
+                      <span class="docs-nav-desc" data-snippet hidden></span>
+                    </a>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ))
+        }
+      </nav>
+      <p class="docs-search-empty" id="docs-search-empty" hidden>No matching pages.</p>
+    </aside>
+
+    <div class="docs-main">
+      <button type="button" class="docs-menu-btn" id="docs-menu-btn" aria-expanded="false">
+        Menu
+      </button>
+      <div class="docs-content">
+        <article class="docs-article prose" id="docs-article">
+          <slot />
+        </article>
+        {
+          toc.length > 0 && (
+            <aside class="docs-outline" aria-label="On this page">
+              <p class="docs-outline-title">On this page</p>
+              <nav class="docs-outline-nav">
+                {toc.map((item) => (
+                  <a href={`#${item.id}`}>{item.label}</a>
+                ))}
+              </nav>
+            </aside>
+          )
+        }
+      </div>
+    </div>
+  </div>
+
+  <script type="application/json" id="docs-search-index" set:html={searchIndexJson} />
+
+  <script is:inline>
+    (function () {
+      const input = document.getElementById("docs-search");
+      const nav = document.getElementById("docs-nav");
+      const empty = document.getElementById("docs-search-empty");
+      const meta = document.getElementById("docs-search-meta");
+      const menuBtn = document.getElementById("docs-menu-btn");
+      const sidebar = document.getElementById("docs-sidebar");
+      const indexEl = document.getElementById("docs-search-index");
+      if (!input || !nav || !indexEl) return;
+
+      /** @type {{ slug: string, href: string, title: string, description: string, headings: string[], text: string }[]} */
+      let searchIndex = [];
+      try {
+        searchIndex = JSON.parse(indexEl.textContent || "[]");
+      } catch (_) {
+        searchIndex = [];
+      }
+
+      const bySlug = new Map(searchIndex.map((p) => [p.slug, p]));
+      const items = Array.from(nav.querySelectorAll("[data-nav-item]"));
+      const groups = Array.from(nav.querySelectorAll("[data-group]"));
+
+      function normalize(s) {
+        return String(s || "")
+          .toLowerCase()
+          .normalize("NFKD")
+          .replace(/[\u0300-\u036f]/g, "")
+          .replace(/[^\p{L}\p{N}\s.+#/_-]+/gu, " ")
+          .replace(/\s+/g, " ")
+          .trim();
+      }
+
+      function tokens(q) {
+        return normalize(q).split(" ").filter((t) => t.length > 0);
+      }
+
+      function scorePage(page, toks) {
+        if (!toks.length) return 0;
+        const titleN = normalize(page.title);
+        const descN = normalize(page.description || "");
+        const headsN = normalize((page.headings || []).join(" "));
+        const bodyN = normalize(page.text || "");
+        const hay = titleN + " " + descN + " " + headsN + " " + bodyN;
+
+        for (let i = 0; i < toks.length; i++) {
+          if (!hay.includes(toks[i])) return 0;
+        }
+
+        let score = 10;
+        if (toks.every((t) => titleN.includes(t))) score += 100;
+        else if (toks.every((t) => descN.includes(t))) score += 70;
+        else if (toks.every((t) => headsN.includes(t))) score += 50;
+        else score += 20;
+
+        const phrase = toks.join(" ");
+        if (titleN.includes(phrase)) score += 40;
+        else if (hay.includes(phrase)) score += 15;
+
+        return score;
+      }
+
+      /** Prefer short description; only fall back to a clean body excerpt. */
+      function previewFor(page, toks) {
+        const desc = (page.description || "").trim();
+        const titleN = normalize(page.title);
+        const descN = normalize(desc);
+        const heads = page.headings || [];
+
+        // Title match → polished one-liner description
+        if (toks.every((t) => titleN.includes(t)) && desc) return desc;
+
+        // Description match
+        if (desc && toks.every((t) => descN.includes(t))) return desc;
+
+        // Matching section heading
+        const head = heads.find((h) => {
+          const n = normalize(h);
+          return toks.every((t) => n.includes(t));
+        });
+        if (head) return "Section · " + head;
+
+        // Body: pull a clean window around the first token, drop leading title echo
+        let raw = (page.text || "").replace(/\s+/g, " ").trim();
+        if (!raw) return desc;
+
+        // Remove "Title Description" prefix noise from searchText
+        const titlePrefix = page.title || "";
+        if (titlePrefix && raw.toLowerCase().startsWith(titlePrefix.toLowerCase())) {
+          raw = raw.slice(titlePrefix.length).trim();
+        }
+        if (desc && raw.toLowerCase().startsWith(desc.toLowerCase())) {
+          // Keep description as the clean preview when body starts with it
+          return desc;
+        }
+
+        const lower = raw.toLowerCase();
+        let best = -1;
+        for (let i = 0; i < toks.length; i++) {
+          const at = lower.indexOf(toks[i]);
+          if (at >= 0 && (best < 0 || at < best)) best = at;
+        }
+        if (best < 0) return desc;
+
+        // Snap to word boundary so we don't start mid-token
+        let start = Math.max(0, best - 20);
+        if (start > 0) {
+          const sp = raw.lastIndexOf(" ", start);
+          if (sp > start - 18) start = sp + 1;
+        }
+        let end = Math.min(raw.length, best + 56);
+        if (end < raw.length) {
+          const sp = raw.indexOf(" ", end);
+          if (sp > 0 && sp < end + 18) end = sp;
+        }
+        let snip = raw.slice(start, end).trim();
+        // Drop orphan fragments under 12 chars
+        if (snip.length < 12 && desc) return desc;
+        if (start > 0) snip = "…" + snip;
+        if (end < raw.length) snip = snip + "…";
+        return snip || desc;
+      }
+
+      function clearResults() {
+        nav.classList.remove("is-searching");
+        items.forEach((li) => {
+          li.hidden = false;
+          const sn = li.querySelector("[data-snippet]");
+          if (sn) {
+            sn.hidden = true;
+            sn.textContent = "";
+          }
+        });
+        groups.forEach((g) => {
+          g.hidden = false;
+        });
+        if (empty) empty.hidden = true;
+        if (meta) {
+          meta.hidden = true;
+          meta.textContent = "";
+        }
+      }
+
+      function runSearch() {
+        const q = (input.value || "").trim();
+        const toks = tokens(q);
+
+        if (!toks.length) {
+          clearResults();
+          return;
+        }
+
+        // Single-character queries are too noisy for full-text — title-only filter
+        const titleOnly = q.length < 2;
+        nav.classList.add("is-searching");
+
+        const scored = searchIndex
+          .map((p) => {
+            if (titleOnly) {
+              const titleN = normalize(p.title);
+              const ok = toks.every((t) => titleN.includes(t));
+              return { p, score: ok ? 100 : 0 };
+            }
+            return { p, score: scorePage(p, toks) };
+          })
+          .filter((x) => x.score > 0)
+          .sort((a, b) => b.score - a.score);
+
+        const matchSlugs = new Set(scored.map((x) => x.p.slug));
+        let visible = 0;
+
+        items.forEach((li) => {
+          const slug = li.getAttribute("data-slug") || "";
+          const page = bySlug.get(slug);
+          const show = matchSlugs.has(slug);
+          li.hidden = !show;
+          if (!show) return;
+          visible++;
+          const sn = li.querySelector("[data-snippet]");
+          if (sn && page) {
+            const text = previewFor(page, toks);
+            if (text) {
+              sn.textContent = text;
+              sn.hidden = false;
+            } else {
+              sn.hidden = true;
+              sn.textContent = "";
+            }
+          }
+        });
+
+        groups.forEach((g) => {
+          const any = Array.from(g.querySelectorAll("[data-nav-item]")).some((li) => !li.hidden);
+          g.hidden = !any;
+        });
+
+        if (empty) empty.hidden = visible > 0;
+        if (meta) {
+          if (visible > 0) {
+            meta.hidden = false;
+            meta.textContent = visible === 1 ? "1 result" : visible + " results";
+          } else {
+            meta.hidden = true;
+            meta.textContent = "";
+          }
+        }
+      }
+
+      input.addEventListener("input", runSearch);
+      input.addEventListener("keydown", (e) => {
+        if (e.key === "Escape") {
+          input.value = "";
+          clearResults();
+          input.blur();
+        }
+      });
+
+      if (menuBtn && sidebar) {
+        menuBtn.addEventListener("click", () => {
+          const open = sidebar.classList.toggle("open");
+          menuBtn.setAttribute("aria-expanded", open ? "true" : "false");
+        });
+      }
+    })();
+  </script>
+</Base>

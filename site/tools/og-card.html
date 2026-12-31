@@ -1,0 +1,74 @@
+<!doctype html>
+<!--
+  Source for public/og.png (the social-share card: Discord / Twitter / Slack unfurls).
+  Not a page — it is never built or shipped, it only generates the asset.
+
+  Regenerate after a rename or a copy change (1200x630):
+    npx playwright screenshot --viewport-size=1200,630 \
+      site/tools/og-card.html site/public/og.png
+  (or open it and screenshot the .card element at 1200x630)
+-->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Social card source (renders to public/og.png)</title>
+    <style>
+      * { box-sizing: border-box; margin: 0; }
+      body {
+        width: 1200px; height: 630px; display: flex;
+        font-family: "Inter", "Segoe UI", system-ui, sans-serif;
+        background: #1a1b1e; color: #e6e8ea; overflow: hidden;
+      }
+      .card {
+        width: 1200px; height: 630px; padding: 76px 80px;
+        display: flex; flex-direction: column; justify-content: space-between;
+        position: relative;
+        background:
+          radial-gradient(900px 460px at 82% -12%, rgba(88, 101, 242, 0.30), transparent 62%),
+          radial-gradient(680px 400px at 6% 108%, rgba(34, 158, 217, 0.20), transparent 60%),
+          #1a1b1e;
+      }
+      .card::after {
+        content: ""; position: absolute; inset: 0;
+        border: 1px solid #3f4147; border-radius: 0;
+      }
+      .brand { display: flex; align-items: center; gap: 16px; }
+      .mark {
+        width: 54px; height: 54px; border-radius: 13px;
+        background: linear-gradient(135deg, #7b86ff, #5865f2 55%, #229ed9);
+        display: grid; place-items: center; font-size: 28px;
+      }
+      .name { font-size: 30px; font-weight: 650; letter-spacing: -0.01em; }
+      h1 {
+        font-size: 68px; line-height: 1.06; letter-spacing: -0.025em; font-weight: 750;
+        max-width: 900px;
+      }
+      .grad {
+        background: linear-gradient(100deg, #7b86ff, #5865f2 55%, #229ed9);
+        -webkit-background-clip: text; background-clip: text; color: transparent;
+      }
+      .foot { display: flex; align-items: center; gap: 12px; }
+      .chip {
+        font-size: 19px; color: #b9bec6;
+        background: #2b2d31; border: 1px solid #3f4147;
+        padding: 9px 18px; border-radius: 999px;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="card">
+      <div class="brand">
+        <div class="mark">🛡️</div>
+        <div class="name">ModShield</div>
+      </div>
+
+      <h1>Stop the spam, the raids<br /><span class="grad">and the rogue admin.</span></h1>
+
+      <div class="foot">
+        <span class="chip">Discord + Telegram</span>
+        <span class="chip">AI moderation</span>
+        <span class="chip">Teams &amp; roles</span>
+      </div>
+    </div>
+  </body>
+</html>
