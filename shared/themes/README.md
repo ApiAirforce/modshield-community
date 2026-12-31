@@ -2,8 +2,8 @@
 
 One token set for:
 
-- Marketing site (`site/`)
-- React dashboard (`dashboard-web/`)
+- Astro + Svelte marketing site (`site/`)
+- Astro + Svelte dashboard (`dashboard-web/`)
 - Classic dashboard (`bot/src/web/`)
 
 ## Model
@@ -11,7 +11,7 @@ One token set for:
 - **Presets** — named palettes in `presets.json` (`midnight`, `daylight`, …).
 - **Custom** — any color token overridden; stored as `{ mode: "custom", colors: {...}, presetId?, colorScheme?, shape? }`.
 - **Shape** — `{ radius, density }` controls corner radius + page spacing density.
-- **Storage** — `localStorage` key `modshield_ui_theme` (same key across apps so preference follows the browser).
+- **Storage** — `localStorage` key `modshield_ui_theme` (shared only by apps on the same origin).
 
 ## Tokens
 
@@ -34,6 +34,11 @@ One token set for:
 |-------|---------|-----|
 | `radius` | none · sm · md · lg · xl | `--radius` (+ sm/md/lg/xl) |
 | `density` | compact · comfortable · spacious | section/card/nav spacing vars |
+
+## Regenerate theme assets
+
+After editing `presets.json`, run `node shared/themes/generate.mjs` from the repository root.
+It writes the CSS and browser script for the website and both dashboards.
 
 ## Apply
 

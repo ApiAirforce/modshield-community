@@ -3,8 +3,8 @@
 //! Applied as a single axum middleware on the dashboard router. The policy is
 //! deliberately conservative and **fill-if-absent**: a header a handler already
 //! set is never overwritten, so routes with intentional behavior (OAuth
-//! redirects, CSV exports, CORS preflights, long-lived static assets, the dev
-//! React bundle) keep working exactly as before.
+//! redirects, CSV exports, CORS preflights, long-lived static assets, the static
+//! dashboard bundle) keep working exactly as before.
 //!
 //! What is added:
 //! - `X-Content-Type-Options: nosniff` on every response.

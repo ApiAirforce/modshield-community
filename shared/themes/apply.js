@@ -1,13 +1,13 @@
 /**
  * Shared theme apply helper (vanilla ESM / browser).
- * Used by marketing site + classic dashboard; React reimplements via TS.
+ * The website and both dashboards load the generated theme.js at startup.
  */
 import catalog from "./presets.json" with { type: "json" };
 
 export const THEME_STORAGE_KEY = catalog.storageKey || "modshield_ui_theme";
 export const THEME_CATALOG = catalog;
 
-/** Map semantic tokens → CSS custom properties (site + classic + react). */
+/** Map semantic tokens → CSS custom properties (site + classic + Svelte). */
 export const CSS_VAR_MAP = {
   bg: ["--bg", "--background", "--ms-bg"],
   bgSoft: ["--bg-soft", "--ms-bg-soft"],

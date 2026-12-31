@@ -8696,6 +8696,10 @@ mod tests {
             assert_eq!(res.status(), StatusCode::OK);
             assert_eq!(res.headers()[header::CACHE_CONTROL], "no-store");
             assert_eq!(res.headers()[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+            assert_eq!(
+                res.headers()[header::REFERRER_POLICY],
+                crate::security_headers::REFERRER_POLICY
+            );
             let body = axum::body::to_bytes(res.into_body(), 65536).await.unwrap();
             let data: serde_json::Value = serde_json::from_slice(&body).unwrap();
             assert_eq!(data["user"]["id"], "router-test");
