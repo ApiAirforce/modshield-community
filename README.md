@@ -47,7 +47,7 @@ the commented dashboard section in `config.toml`. Use a loopback address while
 developing. Set the external base URL and configure HTTPS and authentication
 before sharing a deployment.
 
-Use Node.js 24 and npm for the optional React dashboard and the Astro website.
+Use Node.js 24 and npm for the dashboard and the website. Both use Astro and Svelte 5.
 
 ```sh
 (cd dashboard-web && npm ci && npm run build)
@@ -55,7 +55,7 @@ Use Node.js 24 and npm for the optional React dashboard and the Astro website.
 ```
 
 Run the bot from the repository root with `DASHBOARD_UI=next` to serve the
-React build. Use `DASHBOARD_NEXT_DIR` to override its location. For website
+static Astro build. Use `DASHBOARD_NEXT_DIR` to override its location. For website
 development run `npm run dev` from `site/`. Configure your own URLs, branding,
 service terms and privacy disclosures before hosting a website. Values prefixed
 with `PUBLIC_` are visible to website visitors.
@@ -66,7 +66,7 @@ with `PUBLIC_` are visible to website visitors.
 | --- | --- |
 | `core/` | Platform-independent rules and state transitions |
 | `bot/` | Discord gateway, messaging adapters, storage and HTTP dashboard |
-| `dashboard-web/` | React operator interface |
+| `dashboard-web/` | Astro and Svelte operator interface |
 | `site/` | Astro website and user documentation |
 | `shared/themes/` | Shared theme presets and generation tools |
 

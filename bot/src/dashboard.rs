@@ -561,7 +561,43 @@ pub async fn serve(
         slack,
     };
 
-    // UI routes: React (`DASHBOARD_UI=next` + dashboard-web/dist) or classic vanilla.
+    let ui_dir = next_ui_requested().then(resolve_next_ui_dir).flatten();
+    if let Some(dir) = &ui_dir {
+        println!(
+            "🖥️  dashboard UI: next · dist={} · classic at /legacy",
+            dir.display()
+        );
+    } else {
+        println!(
+            "🖥️  dashboard UI: classic · set DASHBOARD_UI=next and build dashboard-web to switch"
+        );
+    }
+    let has_slack = state.slack.is_some();
+    let app = dashboard_router(state, ui_dir);
+
+    let bind = &config.dashboard.bind;
+    match tokio::net::TcpListener::bind(bind).await {
+        Ok(listener) => {
+            println!(
+                "🖥️  dashboard listening on http://{bind} (login at {}/api/login)",
+                config.dashboard.base_url
+            );
+            if has_slack {
+                println!(
+                    "💬 slack events: {}/api/slack/events",
+                    config.dashboard.base_url.trim_end_matches('/')
+                );
+            }
+            if let Err(e) = axum::serve(listener, app).await {
+                eprintln!("❌ dashboard server error: {e}");
+            }
+        }
+        Err(e) => eprintln!("❌ dashboard: could not bind {bind}: {e}"),
+    }
+}
+
+fn dashboard_router(state: AppState, ui_dir: Option<PathBuf>) -> Router {
+    // UI routes: static dashboard (`DASHBOARD_UI=next` + dashboard-web/dist) or classic vanilla.
     // Classic always available at /legacy for rollback during cutover.
     let app = Router::new()
         .route("/", get(ui_index))
@@ -810,53 +846,23 @@ pub async fn serve(
             post(v1_webhook_test),
         );
 
-    let app = if next_ui_active() {
-        if let Some(dist) = resolve_next_ui_dir() {
-            println!(
-                "🖥️  dashboard UI: React (next) · dist={} · classic at /legacy",
-                dist.display()
-            );
-            app.nest_service("/assets", ServeDir::new(dist.join("assets")))
-                .fallback(get(next_spa_fallback))
-                .with_state(state.clone())
-        } else {
-            eprintln!("⚠️  DASHBOARD_UI=next but dist not found — falling back to classic UI");
-            app.with_state(state.clone())
-        }
-    } else {
-        println!("🖥️  dashboard UI: classic (vanilla) · set DASHBOARD_UI=next for React");
-        app.with_state(state.clone())
+    let app = match ui_dir {
+        Some(dir) => app
+            .nest_service("/assets", ServeDir::new(dir.join("assets")))
+            .fallback(get(next_spa_fallback)),
+        None => app,
     };
-    // Centralized browser security headers (fill-if-absent; see module docs).
-    let app = protect_dashboard(app);
-
-    let bind = &config.dashboard.bind;
-    match tokio::net::TcpListener::bind(bind).await {
-        Ok(listener) => {
-            println!(
-                "🖥️  dashboard listening on http://{bind} (login at {}/api/login)",
-                config.dashboard.base_url
-            );
-            if state.slack.is_some() {
-                println!(
-                    "💬 slack events: {}/api/slack/events",
-                    config.dashboard.base_url.trim_end_matches('/')
-                );
-            }
-            if let Err(e) = axum::serve(listener, app).await {
-                eprintln!("❌ dashboard server error: {e}");
-            }
-        }
-        Err(e) => eprintln!("❌ dashboard: could not bind {bind}: {e}"),
-    }
+    app.with_state(state).layer(axum::middleware::from_fn(
+        crate::security_headers::security_headers_layer,
+    ))
 }
 
-/// `DASHBOARD_UI=next` enables the React app from `dashboard-web/dist` when present.
+/// `DASHBOARD_UI=next` enables the Svelte app from `dashboard-web/dist` when present.
 fn next_ui_requested() -> bool {
     std::env::var("DASHBOARD_UI")
         .map(|v| {
             let v = v.trim().to_ascii_lowercase();
-            v == "next" || v == "react" || v == "1" || v == "true"
+            v == "next" || v == "svelte" || v == "react" || v == "1" || v == "true"
         })
         .unwrap_or(false)
 }
@@ -868,7 +874,7 @@ fn next_ui_active() -> bool {
             .unwrap_or(false)
 }
 
-/// Resolve React build output. Override with `DASHBOARD_NEXT_DIR`.
+/// Resolve static Astro build output. Override with `DASHBOARD_NEXT_DIR`.
 fn resolve_next_ui_dir() -> Option<PathBuf> {
     if let Ok(p) = std::env::var("DASHBOARD_NEXT_DIR") {
         let pb = PathBuf::from(p.trim());
@@ -889,7 +895,7 @@ async fn ui_index() -> Response {
     legacy_index().await.into_response()
 }
 
-/// SPA fallback for React Router paths (`/teams`, `/servers/…`). Never hijacks `/api/*`.
+/// SPA fallback for dashboard routes (`/teams`, `/servers/…`). Never hijacks `/api/*`.
 async fn next_spa_fallback(uri: Uri) -> Response {
     let path = uri.path();
     if path.starts_with("/api") {
@@ -8613,12 +8619,6 @@ fn urlencode(s: &str) -> String {
     out
 }
 
-fn protect_dashboard(app: Router) -> Router {
-    app.layer(axum::middleware::from_fn(
-        crate::security_headers::security_headers_layer,
-    ))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8628,31 +8628,54 @@ mod tests {
         use axum::http::{header, Request, StatusCode};
         use tower::ServiceExt;
 
-        let app = protect_dashboard(
-            Router::new()
-                .route("/legacy", get(legacy_index))
-                .route("/api/me", get(|| async { StatusCode::UNAUTHORIZED })),
-        );
-        for (path, status) in [
-            ("/legacy", StatusCode::OK),
-            ("/api/me", StatusCode::UNAUTHORIZED),
-            ("/api/missing", StatusCode::NOT_FOUND),
-        ] {
-            let req = Request::get(path).body(axum::body::Body::empty()).unwrap();
-            let res = app.clone().oneshot(req).await.unwrap();
-            assert_eq!(res.status(), status);
-            let h = res.headers();
-            assert_eq!(h[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
-            assert_eq!(
-                h[header::REFERRER_POLICY],
-                crate::security_headers::REFERRER_POLICY
-            );
-            if path.starts_with("/api/") {
-                assert_eq!(h[header::CACHE_CONTROL], "no-store");
-            } else {
-                assert_eq!(h[header::X_FRAME_OPTIONS], "SAMEORIGIN");
+        let db_path = std::env::temp_dir().join(format!(
+            "modshield-router-{}-{}.redb",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let client = reqwest::Client::new();
+        let state = AppState {
+            store: Arc::new(RedbStore::open(db_path.to_str().unwrap()).unwrap()),
+            config: Arc::new(BotConfig::default()),
+            bot_token: String::new(),
+            tg_token: String::new(),
+            bot_username: String::new(),
+            email_enabled: false,
+            mailer: Arc::new(NullMailer),
+            sms: Arc::new(crate::messaging::NullSms),
+            panels: Arc::new(Vec::new()),
+            panel_http: client.clone(),
+            http: client.clone(),
+            sessions: Arc::new(Mutex::new(HashMap::new())),
+            delopay: DeloPayClient::new(client, DeloPayConfig::default()),
+            slack: None,
+        };
+        // Exercise both the classic 404 and the dashboard's SPA fallback.
+        for ui_dir in [None, Some(db_path.with_extension("dist"))] {
+            let app = dashboard_router(state.clone(), ui_dir);
+            for (path, status) in [
+                ("/legacy", StatusCode::OK),
+                ("/api/me", StatusCode::UNAUTHORIZED),
+                ("/api/missing", StatusCode::NOT_FOUND),
+            ] {
+                let req = Request::get(path).body(axum::body::Body::empty()).unwrap();
+                let res = app.clone().oneshot(req).await.unwrap();
+                assert_eq!(res.status(), status);
+                let h = res.headers();
+                assert_eq!(h[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+                assert_eq!(
+                    h[header::REFERRER_POLICY],
+                    crate::security_headers::REFERRER_POLICY
+                );
+                if path.starts_with("/api/") {
+                    assert_eq!(h[header::CACHE_CONTROL], "no-store");
+                } else {
+                    assert_eq!(h[header::X_FRAME_OPTIONS], "SAMEORIGIN");
+                }
             }
         }
+        drop(state);
+        std::fs::remove_file(db_path).unwrap();
     }
 
     #[test]

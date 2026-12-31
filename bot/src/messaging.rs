@@ -69,7 +69,7 @@ pub trait SmsGateway: Send + Sync {
 
 // ── Null (default) ───────────────────────────────────────────────────────────
 
-struct NullSms;
+pub(crate) struct NullSms;
 
 #[async_trait]
 impl SmsGateway for NullSms {

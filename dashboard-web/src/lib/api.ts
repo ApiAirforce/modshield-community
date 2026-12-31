@@ -1,6 +1,6 @@
 /**
  * Thin fetch helper for the bot dashboard API.
- * Dev: Vite proxies `/api` → local bot (vite.config.ts).
+ * Dev: Astro proxies `/api` → local bot (astro.config.mjs).
  * Prod: same-origin (empty VITE_API_BASE).
  */
 

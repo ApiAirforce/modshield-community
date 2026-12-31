@@ -22,7 +22,7 @@ The queue status is separate from claim / close.
 
 1. Create one category per status you want to route (any you skip simply
    aren't moved). Give the bot **Manage Channels** there.
-2. In the React dashboard, open the server settings, select Tickets and
+2. In the dashboard, open the server settings, select Tickets and
    enable **Route tickets by next reply**. Choose distinct Discord categories
    and the roles allowed to escalate. Save the settings.
 3. In the classic editor, use the queue JSON field instead. Enter the object

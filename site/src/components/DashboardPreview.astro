@@ -7,10 +7,11 @@
 import { SITE } from "../consts";
 
 interface Props {
+  lang: string;
   label: string;
   note: string;
 }
-const { label, note } = Astro.props;
+const { label, note, lang } = Astro.props;
 
 let host = "dashboard";
 try {
@@ -34,7 +35,7 @@ const cases = [
 ];
 ---
 
-<figure class="dp">
+<figure lang={lang} dir="auto" class="dp">
   <div class="dp-window" role="img" aria-label={label}>
     <div class="dp-chrome">
       <span class="dp-dots" aria-hidden="true"><i></i><i></i><i></i></span>

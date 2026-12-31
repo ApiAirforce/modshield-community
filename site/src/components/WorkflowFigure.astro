@@ -7,13 +7,14 @@
 import type { Workflow } from "../i18n/ui";
 
 interface Props {
+  lang: string;
   w: Workflow;
 }
-const { w } = Astro.props;
+const { w, lang } = Astro.props;
 const s = w.stages;
 ---
 
-<figure class="wf" aria-labelledby="wf-caption">
+<figure lang={lang} dir="auto" class="wf" aria-labelledby="wf-caption">
   <div class="wf-head">
     <span class="wf-kicker">{w.kicker}</span>
     <span class="wf-platform" aria-hidden="true">

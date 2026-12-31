@@ -1,0 +1,192 @@
+<script lang="ts" module>
+  type Alert = {
+    id: string;
+    created_unix: number;
+    scope: string;
+    severity: string;
+    kind: string;
+    title: string;
+    body?: string;
+    href?: string;
+    read?: boolean;
+  };
+
+  function fmtWhen(u: number): string {
+    try {
+      return new Date(u * 1000).toLocaleString();
+    } catch {
+      return "—";
+    }
+  }
+
+  function sevVariant(s: string): "default" | "warn" | "admin" | "premium" {
+    if (s === "critical") return "warn";
+    if (s === "warn") return "premium";
+    return "default";
+  }
+</script>
+
+<script lang="ts">
+  import { onMount } from "svelte";
+  import { Bell, CheckCheck } from "@lucide/svelte";
+
+  import {
+    Badge,
+    Button,
+    buttonVariants,
+    Card,
+    CardContent,
+    CardDescription,
+    CardHeader,
+    CardTitle,
+  } from "@/components/ui";
+  import { api } from "@/lib/api";
+  import { cn } from "@/lib/utils";
+
+  let alerts = $state<Alert[]>([]);
+  let loading = $state(true);
+  let err = $state<string | null>(null);
+  let seq = 0;
+
+  async function load() {
+    const my = ++seq;
+    loading = true;
+    err = null;
+    const r = await api<{ alerts?: Alert[] }>("/api/alerts?limit=100");
+    if (my !== seq) return;
+    loading = false;
+    if (!r.ok) {
+      err = r.body.error || "Failed to load alerts";
+      return;
+    }
+    alerts = r.body.alerts || [];
+  }
+
+  onMount(() => {
+    void load();
+    return () => {
+      seq++;
+    };
+  });
+
+  async function markRead(id: string) {
+    await api(`/api/alerts/${encodeURIComponent(id)}/read`, {
+      method: "POST",
+    });
+    alerts = alerts.map((a) => (a.id === id ? { ...a, read: true } : a));
+  }
+
+  async function markAll() {
+    await api("/api/alerts/read-all", { method: "POST" });
+    alerts = alerts.map((a) => ({ ...a, read: true }));
+  }
+
+  const unread = $derived(alerts.filter((a) => !a.read).length);
+</script>
+
+<div class="space-y-4">
+  <div class="flex flex-wrap items-start justify-between gap-3">
+    <div>
+      <h1 class="text-xl font-semibold">Alerts</h1>
+      <p class="text-sm text-muted-foreground">
+        Leads, bot health, and server issues that need attention.
+      </p>
+    </div>
+    <div class="flex gap-2">
+      <Button
+        type="button"
+        variant="outline"
+        size="sm"
+        onclick={() => void load()}
+        disabled={loading}
+      >
+        Refresh
+      </Button>
+      <Button
+        type="button"
+        size="sm"
+        variant="secondary"
+        disabled={!unread}
+        onclick={() => void markAll()}
+      >
+        <CheckCheck class="h-3.5 w-3.5" />
+        Mark all read
+      </Button>
+    </div>
+  </div>
+
+  {#if err}
+    <p class="text-sm text-destructive" role="alert">{err}</p>
+  {/if}
+
+  {#if loading && !alerts.length}
+    <p class="text-sm text-muted-foreground">Loading…</p>
+  {/if}
+
+  {#if !loading && alerts.length === 0}
+    <Card>
+      <CardContent class="flex flex-col items-center gap-2 py-12 text-center">
+        <Bell class="h-8 w-8 text-muted-foreground/50" />
+        <p class="text-sm font-medium">No alerts yet</p>
+        <p class="max-w-sm text-xs text-muted-foreground">
+          New enterprise leads, Missing Access slash-command failures, and low
+          server health will show up here.
+        </p>
+      </CardContent>
+    </Card>
+  {/if}
+
+  <ul class="space-y-2">
+    {#each alerts as a (a.id)}
+      <li>
+        <Card
+          class={cn(
+            "transition-colors",
+            !a.read && "border-primary/40 bg-primary/5",
+          )}
+        >
+          <CardHeader
+            class="flex flex-row items-start justify-between gap-2 space-y-0 pb-2"
+          >
+            <div class="min-w-0">
+              <div class="mb-1 flex flex-wrap items-center gap-1.5">
+                <Badge variant={sevVariant(a.severity)}>{a.severity}</Badge>
+                <Badge variant="default">{a.kind}</Badge>
+                {#if !a.read}
+                  <Badge variant="admin">unread</Badge>
+                {/if}
+              </div>
+              <CardTitle class="text-base">{a.title}</CardTitle>
+              {#if a.body}
+                <CardDescription class="mt-1">{a.body}</CardDescription>
+              {/if}
+              <p class="mt-1.5 text-[11px] text-muted-foreground">
+                {fmtWhen(a.created_unix)} · {a.scope}
+              </p>
+            </div>
+            <div class="flex shrink-0 flex-col gap-1">
+              {#if a.href}
+                <a
+                  href={a.href.startsWith("/") ? a.href : `/${a.href}`}
+                  class={buttonVariants({ size: "sm", variant: "outline" })}
+                >
+                  Open
+                </a>
+              {/if}
+              {#if !a.read}
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  onclick={() => void markRead(a.id)}
+                >
+                  Mark read
+                </Button>
+              {/if}
+            </div>
+          </CardHeader>
+        </Card>
+      </li>
+    {/each}
+  </ul>
+</div>

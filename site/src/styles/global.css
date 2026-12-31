@@ -218,8 +218,8 @@ main:focus { outline: none; }
 /* right-to-left: flip the few directional bits the landing relies on. */
 [dir="rtl"] .nav-links { margin-left: 0; margin-right: auto; }
 [dir="rtl"] .menu { margin-left: 0; margin-right: auto; }
-[dir="rtl"] .split li { padding-left: 0; padding-right: 26px; }
-[dir="rtl"] .split li::before { left: auto; right: 0; }
+[dir="rtl"] .split-copy li { padding-left: 0; padding-right: 26px; }
+[dir="rtl"] .split-copy li::before { left: auto; right: 0; }
 [dir="rtl"] .foot-in, [dir="rtl"] .split h2 { text-align: right; }
 
 /* ── buttons ─────────────────────────────────────────────────────────────── */
@@ -321,10 +321,10 @@ h2 { font-size: clamp(27px, 3.4vw, 38px); line-height: 1.15; letter-spacing: -0.
 .split { display: grid; grid-template-columns: 1fr 1fr; gap: 48px; align-items: center; }
 @media (max-width: 860px) { .split { grid-template-columns: 1fr; gap: 32px; } }
 .split h2 { text-align: left; }
-.split ul { list-style: none; padding: 0; margin: 22px 0 0; }
-.split li { padding: 7px 0 7px 26px; position: relative; color: var(--muted); }
-.split li::before { content: "✓"; position: absolute; left: 0; color: var(--ok-text); font-weight: 700; }
-.split li strong { color: var(--text); font-weight: 600; }
+.split-copy ul { list-style: none; padding: 0; margin: 22px 0 0; }
+.split-copy li { padding: 7px 0 7px 26px; position: relative; color: var(--muted); }
+.split-copy li::before { content: "✓"; position: absolute; left: 0; color: var(--ok-text); font-weight: 700; }
+.split-copy li strong { color: var(--text); font-weight: 600; }
 .split--wide { grid-template-columns: minmax(0, 0.8fr) minmax(0, 1.2fr); }
 .split-copy { min-width: 0; }
 @media (max-width: 860px) { .split--wide { grid-template-columns: 1fr; } }

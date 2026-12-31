@@ -10,6 +10,7 @@ interface Props {
 const { lang = "en" } = Astro.props;
 const c = t(lang);
 const w = tw(lang);
+const workflowLang = c.workflow ? lang : "en";
 const pad = (n: number) => String(n).padStart(2, "0");
 // The API docs are English-only, so that link never carries a locale prefix.
 const docsHref = "/docs";
@@ -49,7 +50,7 @@ const FEATURE_SLUGS = [
       <p class="hero-note">{c.hero.note}</p>
     </div>
     <div class="hero-art">
-      <WorkflowFigure w={w} />
+      <WorkflowFigure lang={workflowLang} w={w} />
     </div>
   </div>
 </section>
@@ -73,7 +74,7 @@ const FEATURE_SLUGS = [
             <h3>{f.title}</h3>
             <p>{f.body}</p>
             {slug && (
-              <span class="fcard-more">
+              <span class="fcard-more" lang={workflowLang}>
                 {w.learnMore}
                 <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M3 8h9M8.5 4.5 12 8l-3.5 3.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" /></svg>
               </span>
@@ -123,7 +124,7 @@ const FEATURE_SLUGS = [
         <a class="btn btn-primary" href={SITE.dashboardUrl}>{c.nav.openDashboard}</a>
       </div>
     </div>
-    <DashboardPreview label={w.previewLabel} note={w.previewNote} />
+    <DashboardPreview lang={workflowLang} label={w.previewLabel} note={w.previewNote} />
   </div>
 </section>
 

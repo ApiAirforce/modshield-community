@@ -11,16 +11,23 @@
     "build": "astro build",
     "preview": "astro preview",
     "astro": "astro",
-    "check:i18n": "node ./scripts/check-i18n.mjs"
+    "check:i18n": "node ./scripts/check-i18n.mjs",
+    "check": "astro sync && svelte-check --tsconfig ./tsconfig.json"
   },
   "dependencies": {
     "@astrojs/sitemap": "^3.7.8",
-    "astro": "^7.5.1"
+    "@astrojs/svelte": "^9.1.7",
+    "astro": "^7.5.5",
+    "svelte": "^5.64.0"
   },
   "overrides": {
     "svgo": {
       "css-select": "^7.0.0",
       "css-what": "^8.1.0"
     }
+  },
+  "devDependencies": {
+    "svelte-check": "^4.8.2",
+    "typescript": "~6.0.3"
   }
 }

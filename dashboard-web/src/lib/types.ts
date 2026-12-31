@@ -1,4 +1,4 @@
-/** API shapes used by the React shell. Expand as pages are ported. */
+/** API shapes used by the dashboard. */
 
 export type ProviderLink = {
   provider: string;

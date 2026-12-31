@@ -28,7 +28,7 @@ chrono = "0.4"
 # Optional web dashboard (off unless [dashboard] is configured): a small axum
 # service in the bot process, sharing the same redb store as the gateway.
 axum = "0.7"
-# Serve React dashboard-web/dist (Plan 26 cutover) when DASHBOARD_UI=next.
+# Serve the static dashboard-web/dist (Plan 26 cutover) when DASHBOARD_UI=next.
 tower-http = { version = "0.5", features = ["fs"] }
 rand = "0.8"
 # Resolves dsc.gg vanity redirects (Location header) and backs the AI-moderation

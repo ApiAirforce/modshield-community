@@ -273,12 +273,12 @@ const copy: Copy = {
         "Priority support",
         "Early access to new premium features",
       ],
-      cta: "Upgrade in dashboard",
+      cta: "Open the dashboard",
       badge: "Best value yearly",
       featured: true,
       priceNote: "or $29.99 billed yearly",
     },
-    note: "Free forever for core moderation. Premium checkout runs through DeloPay from the dashboard (Account → Billing). $2.99/mo or $29.99/yr USD.",
+    note: "Core moderation is free. Premium checkout is not yet available.",
   },
   trust: {
     heading: "Built to not get you in trouble",
@@ -294,7 +294,7 @@ const copy: Copy = {
     items: [
       { q: "Does it really run on Discord and Telegram?", a: "Yes — and not as two bots bolted together. The moderation engine is platform-agnostic; Discord and Telegram are two front doors onto the same rules, the same settings and the same history. A filter you tune once behaves the same on both." },
       { q: "How long does setup take?", a: "Minutes. Invite the bot, open the dashboard, turn on the filters you want. There is nothing to install, no server to rent and no database to run — we host all of it." },
-      { q: "How much does it cost?", a: "Core moderation is free. Premium costs $2.99 per month or $29.99 per year and includes higher limits." },
+      { q: "How much does it cost?", a: "Core moderation is free. When checkout opens, Premium will cost $2.99 per month or $29.99 per year." },
       { q: "Will the AI moderation flag my regular members?", a: "It is deliberately conservative: borderline and benign messages are left alone, and you write the policy it judges against, per server. If the model is slow or unreachable the bot fails open — it allows the message rather than punish someone on a guess." },
       { q: "Can my moderators help without me handing over the keys?", a: "That is what teams are for. Invite them with a role: admins can change settings, viewers can only look. Ownership transfers explicitly, and a server's own platform admins are never locked out." },
       { q: "What if the bot gets something wrong?", a: "Every action is a numbered case in the mod-log, so you can see exactly what happened and why. Jails restore the member's original roles when you lift them, and strikes decay over time instead of following someone forever." },

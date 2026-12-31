@@ -1,5 +1,6 @@
 // @ts-check
 import { defineConfig } from "astro/config";
+import svelte from "@astrojs/svelte";
 import sitemap from "@astrojs/sitemap";
 
 // The canonical origin is read straight from the environment here (astro.config
@@ -24,6 +25,7 @@ export default defineConfig({
     routing: { prefixDefaultLocale: false, redirectToDefaultLocale: false },
   },
   integrations: [
+    svelte(),
     sitemap({
       i18n: { defaultLocale: "en", locales: Object.fromEntries(locales.map((l) => [l, l])) },
     }),

@@ -1,0 +1,30 @@
+---
+import "../index.css";
+import App from "../App.svelte";
+---
+<!doctype html>
+<html lang="en" data-theme="midnight">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="robots" content="noindex" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <title>ModShield Dashboard</title>
+    <script is:inline>
+      try {
+        const saved = JSON.parse(localStorage.getItem("modshield_ui_theme") || "null");
+        if (saved?.presetId) document.documentElement.dataset.theme = saved.presetId;
+      } catch {}
+    </script>
+    <script is:inline src="/theme.js"></script>
+    <script is:inline>window.ModshieldTheme?.bootstrap();</script>
+  </head>
+  <body>
+    <App client:only="svelte">
+      <div slot="fallback" class="grid min-h-screen place-items-center text-muted-foreground" role="status">
+        Opening ModShield…
+      </div>
+    </App>
+    <noscript>Enable JavaScript to manage your servers.</noscript>
+  </body>
+</html>
