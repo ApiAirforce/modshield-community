@@ -12,15 +12,22 @@
 //! messages cannot interleave read-move-write. Replies that arrive while the
 //! channel is busy are queued (in message order) and routed by the task that
 //! holds the channel before it releases it, so no reply is lost to a timeout.
+//! Replies seen before any queue state is saved are classified later, against
+//! the saved state; while a status command initializes tracking it publishes
+//! the staff role set of the tier it resolved, so such replies are qualified
+//! on arrival (before the pending limit applies). `!close` first marks the channel closing (no new routing or
+//! commands), lets in-flight work finish, then clears it. The lifecycle lock
+//! lives apart from the routing slots so its identity survives the close.
 
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 use serenity::all::{
     Channel, ChannelId, ChannelType, Context, EditChannel, GuildId, Http, Message, MessageType,
     UserId,
 };
+use serenity::http::CacheHttp;
 
 use airforce_modbot_core::ticket_queue::{
     self as q, Authority, Denial, Participant, QueueEvent, QueueStatus, StatusCommand,
@@ -35,45 +42,138 @@ use crate::store::RedbStore;
 /// replies decide the status).
 const MAX_PENDING: usize = 50;
 
+/// How a queued reply's author takes part in the ticket.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Role {
+    /// Classified against the saved queue state when the reply arrived.
+    Known(Participant),
+    /// No queue state was saved yet (e.g. a command is initializing tracking);
+    /// classified against the saved state when routed, under the lifecycle lock.
+    Deferred { roles: Vec<String>, owner: bool },
+}
+
 /// A regular reply waiting to be routed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PendingReply {
     message_id: u64,
     author: UserId,
-    participant: Participant,
+    role: Role,
+}
+
+impl PendingReply {
+    fn is_deferred(&self) -> bool {
+        matches!(self.role, Role::Deferred { .. })
+    }
+}
+
+/// Staff qualification published by a status command that initializes
+/// tracking: the opener and the staff roles of the tier it resolved (the tier
+/// its state is saved with).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Published {
+    opener_id: String,
+    staff_roles: Vec<String>,
+}
+
+impl Published {
+    /// Qualify a deferred reply against the published tier; same rule as
+    /// [`plan_route`] (`is_staff(roles) || owner`).
+    fn qualify(&self, reply: &mut PendingReply) {
+        let participant = match &reply.role {
+            Role::Deferred { roles, owner } => {
+                let staff = *owner
+                    || roles
+                        .iter()
+                        .map(|r| r.trim())
+                        .any(|r| !r.is_empty() && self.staff_roles.iter().any(|s| s.trim() == r));
+                q::classify_participant(&reply.author.to_string(), &self.opener_id, staff)
+            }
+            Role::Known(_) => return,
+        };
+        reply.role = Role::Known(participant);
+    }
 }
 
 /// Per-channel serialization state.
 #[derive(Debug, Default)]
 struct Slot {
-    lifecycle: std::sync::Arc<tokio::sync::Mutex<()>>,
     busy: bool,
+    /// `!close` started: no new routing work is admitted; in-flight work finishes.
+    closing: bool,
     pending: Vec<PendingReply>,
     /// Newest message id already reflected in the status; older events are stale.
     last_applied: u64,
+    /// Tier qualification published by the holding command, if any.
+    published: Option<Published>,
 }
 
 impl Slot {
+    /// Publish `published` and qualify the deferred replies already queued.
+    fn publish(&mut self, published: Published) {
+        for reply in &mut self.pending {
+            published.qualify(reply);
+        }
+        // Observers cannot evict legitimate replies.
+        self.pending
+            .retain(|p| p.role != Role::Known(Participant::Other));
+        self.published = Some(published);
+    }
+
     /// Queue a reply; returns `true` when the caller now holds the channel.
-    fn enqueue(&mut self, reply: PendingReply) -> bool {
+    fn enqueue(&mut self, mut reply: PendingReply) -> bool {
+        if self.closing {
+            return false;
+        }
+        // Qualify before the limit applies, so a staff reply isn't evicted
+        // as unqualified.
+        if let Some(published) = &self.published {
+            published.qualify(&mut reply);
+            if reply.role == Role::Known(Participant::Other) {
+                return false;
+            }
+        }
         if reply.message_id > self.last_applied {
             self.pending.push(reply);
             if self.pending.len() > MAX_PENDING {
                 self.pending.sort_by_key(|p| p.message_id);
-                self.pending.remove(0);
+                // During membership lookup a full run of opener messages must
+                // not evict a newer potential staff reply. Only the newest
+                // opener can affect the final status. Preserve it even if the
+                // rest of the batch turns out to be observers.
+                let first_deferred = self.pending.iter().position(PendingReply::is_deferred);
+                let victim = if let Some(deferred) = first_deferred {
+                    let mut openers = self
+                        .pending
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, r)| r.role == Role::Known(Participant::Opener));
+                    match (openers.next(), openers.next()) {
+                        (Some((older, _)), Some(_)) => older,
+                        _ => deferred,
+                    }
+                } else {
+                    0
+                };
+                self.pending.remove(victim);
             }
         }
         !std::mem::replace(&mut self.busy, true)
     }
 
     /// Take queued replies newer than the last applied one, oldest first.
+    /// Deferred replies do not advance the watermark until qualified. Nothing
+    /// is handed out once the close has started.
     fn take_batch(&mut self) -> Vec<PendingReply> {
+        if self.closing {
+            self.pending.clear();
+            return Vec::new();
+        }
         let last = self.last_applied;
         let mut batch = std::mem::take(&mut self.pending);
         batch.retain(|p| p.message_id > last);
         batch.sort_by_key(|p| p.message_id);
         batch.dedup_by_key(|p| p.message_id);
-        if let Some(newest) = batch.last() {
+        if let Some(newest) = batch.iter().rev().find(|p| !p.is_deferred()) {
             self.last_applied = newest.message_id;
         }
         batch
@@ -89,11 +189,47 @@ fn with_slots<R>(f: impl FnOnce(&mut HashMap<u64, Slot>) -> R) -> R {
     f(&mut slots)
 }
 
+type LifecycleLock = Arc<tokio::sync::Mutex<()>>;
+
+/// The lifecycle mutex of `channel`. Kept apart from the routing slots so its
+/// identity stays stable while any holder or waiter references it, even after
+/// the slot was removed on close. Only entries with no references are pruned.
+fn lifecycle_mutex(channel: u64) -> LifecycleLock {
+    static L: OnceLock<Mutex<HashMap<u64, Weak<tokio::sync::Mutex<()>>>>> = OnceLock::new();
+    let mut locks = L
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(live) = locks.get(&channel).and_then(Weak::upgrade) {
+        return live;
+    }
+    locks.retain(|_, w| w.strong_count() > 0);
+    let fresh = LifecycleLock::default();
+    locks.insert(channel, Arc::downgrade(&fresh));
+    fresh
+}
+
 /// Serialize the dashboard's write with Discord placement and queue persistence.
-/// The synchronous slots mutex is never held while waiting for Discord.
+/// The synchronous maps are never held while waiting for Discord.
 pub(crate) async fn lifecycle(channel: u64) -> tokio::sync::OwnedMutexGuard<()> {
-    let mutex = with_slots(|slots| slots.entry(channel).or_default().lifecycle.clone());
-    mutex.lock_owned().await
+    lifecycle_mutex(channel).lock_owned().await
+}
+
+fn is_closing(channel: u64) -> bool {
+    with_slots(|slots| slots.get(&channel).is_some_and(|s| s.closing))
+}
+
+/// Close intent for one channel; cleared if the close is abandoned midway.
+struct CloseIntent(u64);
+
+impl Drop for CloseIntent {
+    fn drop(&mut self) {
+        with_slots(|slots| {
+            if let Some(slot) = slots.get_mut(&self.0) {
+                slot.closing = false;
+            }
+        });
+    }
 }
 
 /// Exclusive access to one ticket channel.
@@ -116,23 +252,54 @@ impl ChannelGuard {
         }
     }
 
+    /// Take the idle channel; refused once a close has started.
     fn try_acquire(channel: u64) -> Option<Self> {
         let acquired = with_slots(|slots| {
             let slot = slots.entry(channel).or_default();
+            !slot.closing && !std::mem::replace(&mut slot.busy, true)
+        });
+        Self::held(channel, acquired)
+    }
+
+    /// Mark the channel closing (blocking new work) and take it when idle.
+    fn acquire_for_close(channel: u64) -> Option<Self> {
+        let acquired = with_slots(|slots| {
+            let slot = slots.entry(channel).or_default();
+            slot.closing = true;
             !std::mem::replace(&mut slot.busy, true)
         });
         Self::held(channel, acquired)
+    }
+
+    /// Discard the channel's routing state while held, without releasing a
+    /// slot that a later message may have created.
+    fn forget(mut self) {
+        self.held = false;
+        forget_channel(self.channel);
     }
 
     /// Queue `reply`; returns the guard when this caller must route the queue,
     /// `None` when the current holder will pick the reply up.
     fn enqueue(channel: u64, reply: PendingReply) -> Option<Self> {
         // Observers cannot advance the watermark or evict legitimate replies.
-        if reply.participant == Participant::Other {
+        if reply.role == Role::Known(Participant::Other) {
             return None;
         }
         let acquired = with_slots(|slots| slots.entry(channel).or_default().enqueue(reply));
         Self::held(channel, acquired)
+    }
+
+    /// Publish the tier qualification for as long as the returned value lives
+    /// (cleared on drop, including when the command is canceled).
+    fn publish(&self, published: Published) -> Publication {
+        with_slots(|slots| {
+            if let Some(slot) = slots.get_mut(&self.channel) {
+                if self.held && !slot.closing {
+                    slot.publish(published);
+                }
+            }
+        });
+        Publication(self.channel)
     }
 
     /// Mark `message_id` as reflected in the status (older replies are stale).
@@ -180,15 +347,38 @@ impl Drop for ChannelGuard {
     }
 }
 
-/// Wait (bounded, ~5s) for exclusive access to one ticket channel.
-async fn lock_channel(channel: u64) -> Option<ChannelGuard> {
+/// A published tier qualification; withdrawn when dropped.
+struct Publication(u64);
+
+impl Drop for Publication {
+    fn drop(&mut self) {
+        with_slots(|slots| {
+            if let Some(slot) = slots.get_mut(&self.0) {
+                slot.published = None;
+            }
+        });
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum LockError {
+    Busy,
+    Closing,
+}
+
+/// Wait (bounded, ~5s) for exclusive access to one ticket channel; gives up
+/// at once when the ticket is closing.
+async fn lock_channel(channel: u64) -> Result<ChannelGuard, LockError> {
     for _ in 0..100 {
         if let Some(guard) = ChannelGuard::try_acquire(channel) {
-            return Some(guard);
+            return Ok(guard);
+        }
+        if is_closing(channel) {
+            return Err(LockError::Closing);
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    None
+    Err(LockError::Busy)
 }
 
 fn forget_channel(channel: u64) {
@@ -207,6 +397,170 @@ fn workflow_closed(store: &RedbStore, guild: &str, channel: u64) -> bool {
             t.channel_id.trim().parse::<u64>().ok() == Some(channel)
                 && t.status == TicketStatus::Closed
         })
+}
+
+/// Ticket inputs re-read right before any Discord effect.
+struct TicketView {
+    cfg: TicketsConfig,
+    opener_id: String,
+    closed: bool,
+    state: Option<TicketQueueState>,
+}
+
+/// Common boundary for routing and manual commands: `None` once `!close` has
+/// started or the ticket is no longer mapped. The caller checks that the queue
+/// is active for `cfg`.
+fn ticket_view(
+    store: &RedbStore,
+    guild: &str,
+    channel: u64,
+    cfg: TicketsConfig,
+) -> Option<TicketView> {
+    if is_closing(channel) {
+        return None;
+    }
+    let opener_id = store.ticket_opener(guild, channel)?.to_string();
+    let closed = workflow_closed(store, guild, channel);
+    let state = TicketQueueState::load(store, guild, &channel.to_string())
+        .filter(|s| s.opener_id == opener_id);
+    Some(TicketView {
+        cfg,
+        opener_id,
+        closed,
+        state,
+    })
+}
+
+/// Early reply filter (before any Discord request): internal notes, tickets
+/// closed in the dashboard and tickets being closed are not routed.
+fn admit_reply(
+    store: &RedbStore,
+    guild: &str,
+    cfg: &TicketsConfig,
+    channel: u64,
+    content: &str,
+) -> bool {
+    !cfg.queue.is_internal(content)
+        && !workflow_closed(store, guild, channel)
+        && !is_closing(channel)
+}
+
+/// What a status command does, decided from current inputs only.
+#[derive(Debug, PartialEq, Eq)]
+enum CommandPlan {
+    NotStaff,
+    NotEscalator,
+    Usage,
+    Show(String),
+    Closed,
+    /// Same status: repair the placement only.
+    Repair(QueueStatus),
+    Apply(QueueStatus),
+}
+
+fn plan_command(
+    view: &TicketView,
+    cmd: StatusCommand,
+    staff: bool,
+    escalator: bool,
+) -> CommandPlan {
+    if !staff {
+        return CommandPlan::NotStaff;
+    }
+    let current = view.state.as_ref().map(|s| s.status);
+    match cmd {
+        StatusCommand::Usage => CommandPlan::Usage,
+        StatusCommand::Show => CommandPlan::Show(if view.closed {
+            "closed".to_string()
+        } else {
+            current
+                .map(|s| s.label().to_string())
+                .unwrap_or_else(|| "not tracked".to_string())
+        }),
+        StatusCommand::Set(_) if view.closed => CommandPlan::Closed,
+        StatusCommand::Set(target) => {
+            let authority = Authority { staff, escalator };
+            match q::next_status(
+                current,
+                view.closed,
+                QueueEvent::Manual { target, authority },
+            ) {
+                Transition::Unchanged => CommandPlan::Repair(target),
+                Transition::Denied(Denial::NotStaff) => CommandPlan::NotStaff,
+                Transition::Denied(Denial::NotEscalator) => CommandPlan::NotEscalator,
+                Transition::Set(status) => CommandPlan::Apply(status),
+            }
+        }
+    }
+}
+
+/// A transition to apply for one batch.
+struct RouteApply {
+    view: TicketView,
+    tier: String,
+    status: QueueStatus,
+    actor: Option<UserId>,
+}
+
+/// Outcome of planning one batch.
+struct RouteDecision {
+    /// Newest deferred reply qualified against the saved state.
+    qualified: Option<u64>,
+    apply: Option<RouteApply>,
+}
+
+/// Plan one batch under the lifecycle lock: deferred replies are qualified
+/// against the saved state; closed / closing / untracked tickets never move.
+fn plan_route(
+    store: &RedbStore,
+    guild: &str,
+    channel: u64,
+    cfg: TicketsConfig,
+    batch: &[PendingReply],
+) -> RouteDecision {
+    let none = RouteDecision {
+        qualified: None,
+        apply: None,
+    };
+    let Some(mut view) = ticket_view(store, guild, channel, cfg) else {
+        return none;
+    };
+    if view.closed {
+        return none;
+    }
+    let Some(state) = view.state.take() else {
+        return none;
+    };
+    let mut qualified = None;
+    let mut routed = Vec::with_capacity(batch.len());
+    for reply in batch {
+        let participant = match &reply.role {
+            Role::Known(p) => *p,
+            Role::Deferred { roles, owner } => {
+                let staff = q::is_staff(&view.cfg, &state.tier_role_id, roles, false) || *owner;
+                let p = q::classify_participant(&reply.author.to_string(), &view.opener_id, staff);
+                if p != Participant::Other {
+                    qualified = Some(reply.message_id);
+                }
+                p
+            }
+        };
+        if participant != Participant::Other {
+            routed.push((participant, reply.author));
+        }
+    }
+    let actor = routed.last().map(|(_, a)| *a);
+    let folded = q::fold_messages(Some(state.status), false, routed.iter().map(|(p, _)| *p));
+    let apply = match folded {
+        Transition::Set(status) => Some(RouteApply {
+            tier: state.tier_role_id.clone(),
+            view,
+            status,
+            actor,
+        }),
+        _ => None,
+    };
+    RouteDecision { qualified, apply }
 }
 
 /// Discord definitively refused a request (4xx other than timeout / rate
@@ -378,9 +732,12 @@ pub fn on_opened(
 
 /// Drop queue state when a ticket closes.
 pub async fn on_closed(store: &RedbStore, guild: &str, channel: ChannelId) {
-    // A close must not time out and clear the state under a running move.
-    let _guard = loop {
-        if let Some(guard) = ChannelGuard::try_acquire(channel.get()) {
+    // Close intent first: new routing work is refused from here on, so the
+    // wait below only covers work already in flight (never cut short, so the
+    // state is not cleared under a running move).
+    let _intent = CloseIntent(channel.get());
+    let guard = loop {
+        if let Some(guard) = ChannelGuard::acquire_for_close(channel.get()) {
             break guard;
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
@@ -397,8 +754,9 @@ pub async fn on_closed(store: &RedbStore, guild: &str, channel: ChannelId) {
             eprintln!("⚠️ ticket queue: state clear failed for #{ch}: {e}");
         }
     }
-    // Queued replies of a closed ticket are discarded.
-    forget_channel(channel.get());
+    // Queued replies of a closed ticket are discarded. The lifecycle lock is
+    // separate and stays shared with any waiter.
+    guard.forget();
 }
 
 fn is_regular_human(message: &Message) -> bool {
@@ -411,7 +769,7 @@ fn is_regular_human(message: &Message) -> bool {
 }
 
 async fn member_roles(
-    ctx: &Context,
+    ctx: &impl CacheHttp,
     guild_id: GuildId,
     user: UserId,
     message: Option<&Message>,
@@ -420,17 +778,25 @@ async fn member_roles(
         return m.roles.iter().map(|r| r.get().to_string()).collect();
     }
     guild_id
-        .member(&ctx.http, user)
+        .member(ctx.http(), user)
         .await
         .map(|m| m.roles.iter().map(|r| r.get().to_string()).collect())
         .unwrap_or_default()
 }
 
-async fn is_server_owner(ctx: &Context, guild_id: GuildId, user: UserId) -> bool {
-    let cached = ctx.cache.guild(guild_id).map(|g| g.owner_id);
+async fn is_server_owner(ctx: &impl CacheHttp, guild_id: GuildId, user: UserId) -> bool {
+    let cached = ctx
+        .cache()
+        .and_then(|cache| cache.guild(guild_id))
+        .map(|g| g.owner_id);
     let owner = match cached {
         Some(o) => Some(o),
-        None => ctx.http.get_guild(guild_id).await.ok().map(|g| g.owner_id),
+        None => ctx
+            .http()
+            .get_guild(guild_id)
+            .await
+            .ok()
+            .map(|g| g.owner_id),
     };
     owner == Some(user)
 }
@@ -454,8 +820,8 @@ fn ticket_context(
     Some((guild_id, cfg, opener.to_string()))
 }
 
-async fn say(ctx: &Context, channel: ChannelId, text: impl Into<String>) {
-    let _ = channel.say(&ctx.http, text.into()).await;
+async fn say(ctx: &impl CacheHttp, channel: ChannelId, text: impl Into<String>) {
+    let _ = channel.say(ctx.http(), text.into()).await;
 }
 
 /// True when `message` is `!ticket status …` in a live ticket with the queue
@@ -475,9 +841,14 @@ pub async fn on_command(ctx: &Context, store: &RedbStore, message: &Message) -> 
         return false;
     };
     let channel = message.channel_id;
-    let Some(guard) = lock_channel(channel.get()).await else {
-        say(ctx, channel, "Ticket is busy, try again in a moment.").await;
-        return true;
+    let guard = match lock_channel(channel.get()).await {
+        Ok(guard) => guard,
+        Err(LockError::Busy) => {
+            say(ctx, channel, "Ticket is busy, try again in a moment.").await;
+            return true;
+        }
+        // The ticket is being closed: consumed, no further effects.
+        Err(LockError::Closing) => return true,
     };
     run_command(ctx, store, message, guild_id, cmd, &guard).await;
     // Route replies that queued up while the command held the channel.
@@ -489,7 +860,7 @@ pub async fn on_command(ctx: &Context, store: &RedbStore, message: &Message) -> 
 /// membership and ownership are all read after the guard was taken, so an
 /// authority change made while waiting applies.
 async fn run_command(
-    ctx: &Context,
+    ctx: &impl CacheHttp,
     store: &RedbStore,
     message: &Message,
     guild_id: GuildId,
@@ -504,45 +875,41 @@ async fn run_command(
     if !q::queue_active(&cfg) {
         return;
     }
-    let Some(opener_id) = store
-        .ticket_opener(&guild, channel.get())
-        .map(|o| o.to_string())
-    else {
+    let Some(view) = ticket_view(store, &guild, channel.get(), cfg) else {
         return;
     };
-    let closed = workflow_closed(store, &guild, channel.get());
     // Current membership (not the message snapshot) and current ownership.
     let roles = member_roles(ctx, guild_id, author, None).await;
     let owner = is_server_owner(ctx, guild_id, author).await;
-    let state = TicketQueueState::load(store, &guild, &channel.get().to_string())
-        .filter(|s| s.opener_id == opener_id);
-    let tier = match &state {
+    let tier = match &view.state {
         Some(s) => s.tier_role_id.clone(),
         None => {
-            let opener_roles = match opener_id.parse::<u64>().ok().filter(|n| *n != 0) {
+            let opener_roles = match view.opener_id.parse::<u64>().ok().filter(|n| *n != 0) {
                 Some(o) => member_roles(ctx, guild_id, UserId::new(o), None).await,
                 None => Vec::new(),
             };
-            tier_for(&cfg, &opener_roles)
+            tier_for(&view.cfg, &opener_roles)
         }
     };
-    let staff = q::is_staff(&cfg, &tier, &roles, owner);
-    if !staff {
-        say(ctx, channel, "Only ticket staff can use this command.").await;
+    let staff = q::is_staff(&view.cfg, &tier, &roles, owner);
+    let escalator = q::is_escalator(&view.cfg, &roles, owner);
+    let plan = plan_command(&view, cmd, staff, escalator);
+    // Common boundary right before effects: a close that started during the
+    // lookups above wins; nothing is posted or moved.
+    if is_closing(channel.get()) {
         return;
     }
-    let current = state.as_ref().map(|s| s.status);
-    match cmd {
-        StatusCommand::Usage => say(ctx, channel, q::STATUS_USAGE).await,
-        StatusCommand::Show => {
-            let label = if closed {
-                "closed"
-            } else {
-                current.map(|s| s.label()).unwrap_or("not tracked")
-            };
+    let cfg = &view.cfg;
+    let opener_id = &view.opener_id;
+    match plan {
+        CommandPlan::NotStaff => {
+            say(ctx, channel, "Only ticket staff can use this command.").await;
+        }
+        CommandPlan::Usage => say(ctx, channel, q::STATUS_USAGE).await,
+        CommandPlan::Show(label) => {
             say(ctx, channel, format!("Ticket status: **{label}**")).await;
         }
-        StatusCommand::Set(_) if closed => {
+        CommandPlan::Closed => {
             say(
                 ctx,
                 channel,
@@ -550,78 +917,81 @@ async fn run_command(
             )
             .await;
         }
-        StatusCommand::Set(target) => {
-            let authority = Authority {
-                staff,
-                escalator: q::is_escalator(&cfg, &roles, owner),
+        CommandPlan::NotEscalator => {
+            say(
+                ctx,
+                channel,
+                "Only authorized staff can move a ticket into or out of Waiting for Owner.",
+            )
+            .await;
+        }
+        CommandPlan::Repair(target) => {
+            // Authorized, same status: repair the placement only (e.g.
+            // after an admin fixed the category); no state write.
+            guard.mark_applied(message.id.get());
+            let placed = place(ctx.http(), guild_id, channel, cfg, &tier, target).await;
+            let text = match placed {
+                Ok(Some(_)) => format!(
+                    "Ticket is already **{}**; moved it to its category.",
+                    target.label()
+                ),
+                Ok(None) => format!("Ticket is already **{}**.", target.label()),
+                Err(e) => {
+                    eprintln!("⚠️ ticket queue: guild {guild} #{}: {e}", channel.get());
+                    format!(
+                        "Ticket is already **{}**, but it could not be moved to its category. Check the queue categories and the bot's Manage Channels permission.",
+                        target.label()
+                    )
+                }
             };
-            match q::next_status(current, closed, QueueEvent::Manual { target, authority }) {
-                Transition::Unchanged => {
-                    // Authorized, same status: repair the placement only (e.g.
-                    // after an admin fixed the category); no state write.
+            say(ctx, channel, text).await;
+        }
+        CommandPlan::Apply(status) => {
+            // Replies arriving during the move while no state is saved yet are
+            // qualified against the tier resolved here (the one saved), so the
+            // pending limit keeps the newest qualified replies; they are
+            // drained after this command, under the same guard. Withdrawn
+            // when the command ends or is canceled.
+            let _published = view.state.is_none().then(|| {
+                guard.publish(Published {
+                    opener_id: opener_id.clone(),
+                    staff_roles: q::staff_roles(cfg, &tier)
+                        .into_iter()
+                        .map(str::to_string)
+                        .collect(),
+                })
+            });
+            match apply_status(
+                ctx.http(),
+                store,
+                guild_id,
+                channel,
+                cfg,
+                opener_id,
+                &tier,
+                status,
+                Some(author),
+            )
+            .await
+            {
+                Ok(()) => {
+                    // Replies older than this command must not override it.
                     guard.mark_applied(message.id.get());
-                    let placed = place(&ctx.http, guild_id, channel, &cfg, &tier, target).await;
-                    let text = match placed {
-                        Ok(Some(_)) => format!(
-                            "Ticket is already **{}**; moved it to its category.",
-                            target.label()
-                        ),
-                        Ok(None) => format!("Ticket is already **{}**.", target.label()),
-                        Err(e) => {
-                            eprintln!("⚠️ ticket queue: guild {guild} #{}: {e}", channel.get());
-                            format!(
-                                "Ticket is already **{}**, but it could not be moved to its category. Check the queue categories and the bot's Manage Channels permission.",
-                                target.label()
-                            )
-                        }
-                    };
-                    say(ctx, channel, text).await;
-                }
-                Transition::Denied(Denial::NotStaff) => {
-                    say(ctx, channel, "Only ticket staff can use this command.").await;
-                }
-                Transition::Denied(Denial::NotEscalator) => {
                     say(
                         ctx,
                         channel,
-                        "Only authorized staff can move a ticket into or out of Waiting for Owner.",
+                        format!("Ticket status set to **{}**.", status.label()),
                     )
                     .await;
                 }
-                Transition::Set(status) => {
-                    match apply_status(
-                        &ctx.http,
-                        store,
-                        guild_id,
+                Err(e) => {
+                    eprintln!("⚠️ ticket queue: guild {guild} #{}: {e}", channel.get());
+                    say(
+                        ctx,
                         channel,
-                        &cfg,
-                        &opener_id,
-                        &tier,
-                        status,
-                        Some(author),
+                        "Could not update the ticket status. Check the queue categories and the bot's Manage Channels permission.",
                     )
-                    .await
-                    {
-                        Ok(()) => {
-                            // Replies older than this command must not override it.
-                            guard.mark_applied(message.id.get());
-                            say(
-                                ctx,
-                                channel,
-                                format!("Ticket status set to **{}**.", status.label()),
-                            )
-                            .await;
-                        }
-                        Err(e) => {
-                            eprintln!("⚠️ ticket queue: guild {guild} #{}: {e}", channel.get());
-                            say(
-                                ctx,
-                                channel,
-                                "Could not update the ticket status. Check the queue categories and the bot's Manage Channels permission.",
-                            )
-                            .await;
-                        }
-                    }
+                    .await;
                 }
             }
         }
@@ -636,30 +1006,39 @@ pub async fn on_reply(ctx: &Context, store: &RedbStore, message: &Message) {
         return;
     };
     let channel = message.channel_id;
-    if cfg.queue.is_internal(&message.content)
-        || workflow_closed(store, &guild_id.get().to_string(), channel.get())
-    {
+    let guild = guild_id.get().to_string();
+    if !admit_reply(store, &guild, &cfg, channel.get(), &message.content) {
         return;
     }
-    let guild = guild_id.get().to_string();
     let author = message.author.id;
-    let participant = if author.to_string() == opener_id {
-        Participant::Opener
+    let role = if author.to_string() == opener_id {
+        Role::Known(Participant::Opener)
     } else {
-        let Some(state) = TicketQueueState::load(store, &guild, &channel.get().to_string())
-            .filter(|s| s.opener_id == opener_id)
-        else {
-            return;
-        };
         let roles = member_roles(ctx, guild_id, author, Some(message)).await;
-        let staff = q::is_staff(&cfg, &state.tier_role_id, &roles, false)
-            || is_server_owner(ctx, guild_id, author).await;
-        q::classify_participant(&author.to_string(), &opener_id, staff)
+        let state = TicketQueueState::load(store, &guild, &channel.get().to_string())
+            .filter(|s| s.opener_id == opener_id);
+        match state {
+            Some(state) => {
+                let staff = q::is_staff(&cfg, &state.tier_role_id, &roles, false)
+                    || is_server_owner(ctx, guild_id, author).await;
+                Role::Known(q::classify_participant(
+                    &author.to_string(),
+                    &opener_id,
+                    staff,
+                ))
+            }
+            // Tracking may be initializing (e.g. a status command awaiting its
+            // move): qualify against the saved state when routed.
+            None => Role::Deferred {
+                owner: is_server_owner(ctx, guild_id, author).await,
+                roles,
+            },
+        }
     };
     let reply = PendingReply {
         message_id: message.id.get(),
         author,
-        participant,
+        role,
     };
     let Some(guard) = ChannelGuard::enqueue(channel.get(), reply) else {
         return;
@@ -667,7 +1046,8 @@ pub async fn on_reply(ctx: &Context, store: &RedbStore, message: &Message) {
     drain(ctx, store, guild_id, channel, guard).await;
 }
 
-/// Route queued replies until none are left, then release the channel.
+/// Route queued replies until none are left (or a close started), then
+/// release the channel.
 async fn drain(
     ctx: &Context,
     store: &RedbStore,
@@ -676,59 +1056,47 @@ async fn drain(
     mut guard: ChannelGuard,
 ) {
     while let Some(batch) = guard.next_batch() {
-        route_batch(ctx, store, guild_id, channel, &batch).await;
+        if let Some(id) = route_batch(ctx, store, guild_id, channel, &batch).await {
+            guard.mark_applied(id);
+        }
     }
 }
 
 /// Apply one batch of replies (oldest first) as a single transition. Runs under
-/// the channel guard and re-reads config and ticket state.
+/// the channel guard and re-reads config and ticket state. Returns the newest
+/// deferred reply that qualified against the saved state.
 async fn route_batch(
-    ctx: &Context,
+    ctx: &impl CacheHttp,
     store: &RedbStore,
     guild_id: GuildId,
     channel: ChannelId,
     batch: &[PendingReply],
-) {
+) -> Option<u64> {
     let _lifecycle = lifecycle(channel.get()).await;
     let guild = guild_id.get().to_string();
-    let ch = channel.get().to_string();
     let cfg = TicketsConfig::load_for_guild(store, &guild);
     if !q::queue_active(&cfg) {
-        return;
+        return None;
     }
-    let Some(opener_id) = store
-        .ticket_opener(&guild, channel.get())
-        .map(|o| o.to_string())
-    else {
-        return;
-    };
-    let closed = workflow_closed(store, &guild, channel.get());
-    let Some(state) =
-        TicketQueueState::load(store, &guild, &ch).filter(|s| s.opener_id == opener_id)
-    else {
-        return;
-    };
-    let participants = batch.iter().map(|r| r.participant);
-    let actor = batch.last().map(|r| r.author);
-    let folded = q::fold_messages(Some(state.status), closed, participants);
-    let Transition::Set(status) = folded else {
-        return;
-    };
-    if let Err(e) = apply_status(
-        &ctx.http,
-        store,
-        guild_id,
-        channel,
-        &cfg,
-        &opener_id,
-        &state.tier_role_id,
-        status,
-        actor,
-    )
-    .await
-    {
-        eprintln!("⚠️ ticket queue: guild {guild} #{ch}: {e}");
+    let decision = plan_route(store, &guild, channel.get(), cfg, batch);
+    if let Some(apply) = decision.apply {
+        if let Err(e) = apply_status(
+            ctx.http(),
+            store,
+            guild_id,
+            channel,
+            &apply.view.cfg,
+            &apply.view.opener_id,
+            &apply.tier,
+            apply.status,
+            apply.actor,
+        )
+        .await
+        {
+            eprintln!("⚠️ ticket queue: guild {guild} #{}: {e}", channel.get());
+        }
     }
+    decision.qualified
 }
 
 #[cfg(test)]
@@ -739,8 +1107,276 @@ mod tests {
         PendingReply {
             message_id: id,
             author: UserId::new(author),
-            participant: Participant::Staff,
+            role: Role::Known(Participant::Staff),
         }
+    }
+
+    fn deferred(id: u64, author: u64, owner: bool) -> PendingReply {
+        PendingReply {
+            message_id: id,
+            author: UserId::new(author),
+            role: Role::Deferred {
+                roles: Vec::new(),
+                owner,
+            },
+        }
+    }
+
+    fn save_state(s: &RedbStore, guild: &str, channel: u64, opener: u64, status: QueueStatus) {
+        TicketQueueState {
+            guild_id: guild.into(),
+            channel_id: channel.to_string(),
+            opener_id: opener.to_string(),
+            status,
+            tier_role_id: String::new(),
+            updated_unix: 1,
+            updated_by: String::new(),
+        }
+        .save(s)
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn close_intent_blocks_new_work_and_lets_in_flight_finish() {
+        let ch = 9_000_006;
+        let mut holder = ChannelGuard::enqueue(ch, reply(10, 2)).expect("idle channel");
+        // Reply 10 is in flight (its move is running).
+        assert_eq!(holder.next_batch().as_deref().map(ids), Some(vec![10]));
+        assert!(ChannelGuard::enqueue(ch, reply(11, 1)).is_none());
+        // `!close` starts: intent first, then it waits for the holder.
+        assert!(ChannelGuard::acquire_for_close(ch).is_none());
+        assert!(is_closing(ch));
+        // New replies and commands are no longer admitted.
+        assert!(ChannelGuard::enqueue(ch, reply(12, 2)).is_none());
+        assert!(ChannelGuard::try_acquire(ch).is_none());
+        assert_eq!(lock_channel(ch).await.err(), Some(LockError::Closing));
+        // The holder stops after its in-flight move and releases the channel...
+        assert!(holder.next_batch().is_none());
+        assert!(with_slots(|s| s
+            .get(&ch)
+            .is_some_and(|s| s.pending.is_empty())));
+        // ...so the close gets it even with replies still arriving.
+        assert!(ChannelGuard::enqueue(ch, reply(13, 1)).is_none());
+        let close = ChannelGuard::acquire_for_close(ch).expect("drained");
+        close.forget();
+        assert!(!with_slots(|s| s.contains_key(&ch)));
+    }
+
+    #[tokio::test]
+    async fn abandoned_close_clears_its_intent() {
+        let ch = 9_000_008;
+        let db = TempDb::new("abandon");
+        db.store.remember_ticket("1", ch, 42).unwrap();
+        let holder = ChannelGuard::try_acquire(ch).unwrap();
+        {
+            let close = on_closed(&db.store, "1", ChannelId::new(ch));
+            tokio::pin!(close);
+            assert!(tokio::time::timeout(Duration::from_millis(10), &mut close)
+                .await
+                .is_err());
+            assert!(is_closing(ch));
+        }
+        assert!(!is_closing(ch));
+        drop(holder);
+        forget_channel(ch);
+    }
+
+    #[test]
+    fn reply_during_initial_tracking_is_qualified_against_saved_state() {
+        let db = TempDb::new("init");
+        let s = &db.store;
+        let (guild, ch, opener, staff) = ("1", 9_000_009_u64, 42_u64, 7_u64);
+        s.remember_ticket(guild, ch, opener).unwrap();
+        // `!ticket status team` (id 100) holds the channel; no state saved yet.
+        let mut cmd = ChannelGuard::try_acquire(ch).unwrap();
+        // A staff reply during the move is deferred, not dropped.
+        assert!(ChannelGuard::enqueue(ch, deferred(101, staff, true)).is_none());
+        // An unqualified reply cannot advance the watermark by itself.
+        save_state(s, guild, ch, opener, QueueStatus::WaitingTeam);
+        cmd.mark_applied(100);
+        let batch = cmd.next_batch().expect("deferred reply");
+        assert_eq!(ids(&batch), vec![101]);
+        assert_eq!(
+            with_slots(|s| s.get(&ch).map(|s| s.last_applied)),
+            Some(100)
+        );
+        let decision = plan_route(s, guild, ch, TicketsConfig::default(), &batch);
+        assert_eq!(decision.qualified, Some(101));
+        assert_eq!(
+            decision.apply.map(|a| a.status),
+            Some(QueueStatus::WaitingUser)
+        );
+        cmd.mark_applied(101);
+        assert!(cmd.next_batch().is_none());
+
+        // A deferred observer never qualifies; without saved state nothing moves.
+        let observer = [deferred(102, 8, false)];
+        let other = plan_route(s, guild, ch, TicketsConfig::default(), &observer);
+        assert_eq!(other.qualified, None);
+        assert!(other.apply.is_none());
+        assert!(TicketQueueState::clear(s, guild, &ch.to_string()).is_ok());
+        let late = [deferred(103, staff, true)];
+        let untracked = plan_route(s, guild, ch, TicketsConfig::default(), &late);
+        assert_eq!(untracked.qualified, None);
+        assert!(untracked.apply.is_none());
+        forget_channel(ch);
+    }
+
+    #[test]
+    fn deferred_replies_are_evicted_before_known_ones() {
+        let mut slot = Slot {
+            busy: true,
+            ..Default::default()
+        };
+        assert!(!slot.enqueue(reply(1, 1)));
+        for id in 2..=(MAX_PENDING as u64 + 5) {
+            assert!(!slot.enqueue(deferred(id, 3, false)));
+        }
+        let batch = slot.take_batch();
+        assert_eq!(batch.len(), MAX_PENDING);
+        assert_eq!(batch.first().map(|r| r.message_id), Some(1));
+        assert_eq!(slot.last_applied, 1);
+    }
+
+    #[test]
+    fn full_queue_before_membership_lookup_finishes_keeps_staff_reply() {
+        let db = TempDb::new("lookup_overflow");
+        let s = &db.store;
+        let (guild, ch, opener) = ("1", 9_000_019_u64, 42);
+        s.remember_ticket(guild, ch, opener).unwrap();
+        let mut cmd = ChannelGuard::try_acquire(ch).unwrap();
+        for id in 101..=150 {
+            let mut r = reply(id, opener);
+            r.role = Role::Known(Participant::Opener);
+            assert!(ChannelGuard::enqueue(ch, r).is_none());
+        }
+        let mut staff = deferred(151, 7, false);
+        staff.role = Role::Deferred {
+            roles: vec!["500".into()],
+            owner: false,
+        };
+        assert!(ChannelGuard::enqueue(ch, staff).is_none());
+        assert!(ChannelGuard::enqueue(ch, deferred(152, 8, false)).is_none());
+        let published = cmd.publish(Published {
+            opener_id: opener.to_string(),
+            staff_roles: vec!["500".into()],
+        });
+        save_state(s, guild, ch, opener, QueueStatus::WaitingTeam);
+        cmd.mark_applied(100);
+        drop(published);
+        let batch = cmd.next_batch().unwrap();
+        assert!(batch.len() <= MAX_PENDING);
+        assert!(ids(&batch).ends_with(&[150, 151]));
+        let cfg = TicketsConfig {
+            support_role_id: "500".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            plan_route(s, guild, ch, cfg, &batch).apply.unwrap().status,
+            QueueStatus::WaitingUser
+        );
+        assert!(cmd.next_batch().is_none());
+        forget_channel(ch);
+    }
+
+    #[test]
+    fn overflow_during_initial_tracking_keeps_newer_staff_reply() {
+        let db = TempDb::new("overflow");
+        let s = &db.store;
+        let (guild, ch, opener, staff) = ("1", 9_000_011_u64, 42_u64, 7_u64);
+        s.remember_ticket(guild, ch, opener).unwrap();
+        let cfg = || TicketsConfig {
+            support_role_id: "500".into(),
+            ..Default::default()
+        };
+        let opener_reply = |id: u64| PendingReply {
+            message_id: id,
+            author: UserId::new(opener),
+            role: Role::Known(Participant::Opener),
+        };
+        let staff_reply = |id: u64, roles: &[&str]| PendingReply {
+            message_id: id,
+            author: UserId::new(staff),
+            role: Role::Deferred {
+                roles: roles.iter().map(|r| r.to_string()).collect(),
+                owner: false,
+            },
+        };
+        // `!ticket status team` (id 100) holds the channel; no state saved yet.
+        let mut cmd = ChannelGuard::try_acquire(ch).unwrap();
+        for id in 101..=149 {
+            assert!(ChannelGuard::enqueue(ch, opener_reply(id)).is_none());
+        }
+        // Deferred before publication: qualified when the tier is published.
+        assert!(ChannelGuard::enqueue(ch, staff_reply(150, &["500"])).is_none());
+        let published = cmd.publish(Published {
+            opener_id: opener.to_string(),
+            staff_roles: q::staff_roles(&cfg(), "")
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+        });
+        assert!(with_slots(|sl| sl
+            .get(&ch)
+            .is_some_and(|sl| sl.pending.iter().all(|p| !p.is_deferred()))));
+        // A newer staff reply behind 50 older ones evicts the oldest, not itself.
+        assert!(ChannelGuard::enqueue(ch, staff_reply(151, &["500"])).is_none());
+        // A non-staff reply is not queued and evicts nothing.
+        assert!(ChannelGuard::enqueue(ch, staff_reply(152, &["999"])).is_none());
+        save_state(s, guild, ch, opener, QueueStatus::WaitingTeam);
+        cmd.mark_applied(100);
+        drop(published);
+        assert!(with_slots(|sl| sl
+            .get(&ch)
+            .is_some_and(|sl| sl.published.is_none())));
+
+        let batch = cmd.next_batch().expect("queued replies");
+        assert_eq!(batch.len(), MAX_PENDING);
+        assert_eq!(batch.first().map(|r| r.message_id), Some(102));
+        assert_eq!(batch.last().map(|r| r.message_id), Some(151));
+        assert_eq!(
+            batch.last().map(|r| r.role.clone()),
+            Some(Role::Known(Participant::Staff))
+        );
+        let decision = plan_route(s, guild, ch, cfg(), &batch);
+        assert_eq!(
+            decision.apply.map(|a| a.status),
+            Some(QueueStatus::WaitingUser)
+        );
+        assert!(cmd.next_batch().is_none());
+        forget_channel(ch);
+    }
+
+    #[tokio::test]
+    async fn lifecycle_lock_stays_shared_after_close_removes_the_slot() {
+        let ch = 9_000_010;
+        let first = lifecycle(ch).await;
+        let waiting = lifecycle(ch);
+        tokio::pin!(waiting);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), &mut waiting)
+                .await
+                .is_err()
+        );
+        // Close removes the routing slot while a PATCH waits on the lock.
+        with_slots(|s| {
+            s.entry(ch).or_default();
+        });
+        forget_channel(ch);
+        assert!(Arc::ptr_eq(&lifecycle_mutex(ch), &lifecycle_mutex(ch)));
+        let later = lifecycle(ch);
+        tokio::pin!(later);
+        assert!(tokio::time::timeout(Duration::from_millis(10), &mut later)
+            .await
+            .is_err());
+        drop(first);
+        let second = waiting.await;
+        // The later PATCH still waits on the same mutex.
+        assert!(tokio::time::timeout(Duration::from_millis(10), &mut later)
+            .await
+            .is_err());
+        drop(second);
+        let _third = later.await;
     }
 
     fn ids(batch: &[PendingReply]) -> Vec<u64> {
@@ -797,7 +1433,7 @@ mod tests {
         assert!(ChannelGuard::enqueue(ch, reply(10, 2)).is_none());
         for id in 100..200 {
             let mut ignored = reply(id, 3);
-            ignored.participant = Participant::Other;
+            ignored.role = Role::Known(Participant::Other);
             assert!(ChannelGuard::enqueue(ch, ignored).is_none());
         }
         assert_eq!(holder.next_batch().as_deref().map(ids), Some(vec![10]));
@@ -912,6 +1548,124 @@ mod tests {
 
         let closed = workflow_closed(s, guild, channel);
         assert!(closed);
+        let cfg = || {
+            let mut cfg = TicketsConfig {
+                enabled: true,
+                support_role_id: "500".into(),
+                ..Default::default()
+            };
+            cfg.queue.enabled = true;
+            cfg.queue.team_category_id = "9001".into();
+            cfg.queue.user_category_id = "9002".into();
+            cfg
+        };
+        cfg().save_for_guild(s, guild).unwrap();
+        assert!(q::queue_active(&TicketsConfig::load_for_guild(s, guild)));
+        assert!(!admit_reply(s, guild, &cfg(), channel, "hello"));
+        let opener_reply = PendingReply {
+            message_id: 900,
+            author: UserId::new(opener),
+            role: Role::Known(Participant::Opener),
+        };
+        let routed = plan_route(s, guild, channel, cfg(), &[opener_reply]);
+        assert!(routed.apply.is_none());
+        let staff_reply = deferred(901, 7, true);
+        let routed = plan_route(s, guild, channel, cfg(), &[staff_reply]);
+        assert!(routed.apply.is_none() && routed.qualified.is_none());
+        let view = ticket_view(s, guild, channel, cfg()).expect("still mapped");
+        assert!(view.closed);
+        assert_eq!(
+            plan_command(&view, StatusCommand::Set(WaitingOwner), true, true),
+            CommandPlan::Closed
+        );
+        assert_eq!(
+            plan_command(&view, StatusCommand::Set(WaitingTeam), true, false),
+            CommandPlan::Closed
+        );
+        assert_eq!(
+            plan_command(&view, StatusCommand::Show, true, false),
+            CommandPlan::Show("closed".into())
+        );
+        assert_eq!(
+            plan_command(&view, StatusCommand::Set(WaitingTeam), false, false),
+            CommandPlan::NotStaff
+        );
+        // Exercise both production paths against a local Discord stand-in.
+        // Success requires an authorized staff command, no attempted move
+        // (not even a channel lookup), and the unchanged full persisted row.
+        let (calls, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mock = axum::Router::new().fallback(
+            move |method: axum::http::Method, uri: axum::http::Uri, body: axum::body::Bytes| {
+                let calls = calls.clone();
+                async move {
+                    let route = uri.path().to_string();
+                    calls
+                        .send((
+                            method.clone(),
+                            route.clone(),
+                            String::from_utf8_lossy(&body).into_owned(),
+                        ))
+                        .unwrap();
+                    if route.ends_with("/members/7") {
+                        let mut member = serenity::all::Member::default();
+                        member.user.id = UserId::new(7);
+                        member.roles = vec![serenity::all::RoleId::new(500)];
+                        return axum::Json(serde_json::to_value(member).unwrap());
+                    }
+                    axum::Json(serde_json::json!({}))
+                }
+            },
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http = serenity::http::HttpBuilder::new("test-only")
+            .ratelimiter_disabled(true)
+            .proxy(format!("http://{}", listener.local_addr().unwrap()))
+            .build();
+        let server = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+        let before = TicketQueueState::load(s, guild, &channel.to_string()).unwrap();
+        let gid = GuildId::new(1);
+        let cid = ChannelId::new(channel);
+        let mut user_reply = reply(910, opener);
+        user_reply.role = Role::Known(Participant::Opener);
+        assert!(route_batch(&http, s, gid, cid, &[user_reply])
+            .await
+            .is_none());
+        assert!(rx.try_recv().is_err());
+        let mut message = Message::default();
+        message.author.id = UserId::new(7);
+        message.channel_id = cid;
+        message.guild_id = Some(gid);
+        let guard = ChannelGuard::try_acquire(channel).unwrap();
+        run_command(
+            &http,
+            s,
+            &message,
+            gid,
+            StatusCommand::Set(WaitingTeam),
+            &guard,
+        )
+        .await;
+        drop(guard);
+        server.abort();
+        let mut closed_reply = false;
+        while let Ok((method, path, text)) = rx.try_recv() {
+            if path.contains("/channels/") {
+                assert_eq!(method, axum::http::Method::POST);
+                assert!(path.ends_with("/messages"));
+                assert!(text.contains("ticket is closed"), "{text}");
+                closed_reply = true;
+            }
+        }
+        assert!(closed_reply);
+        assert_eq!(
+            TicketQueueState::load(s, guild, &channel.to_string()),
+            Some(before)
+        );
+        // A Discord close in progress blocks the same boundary.
+        let close = ChannelGuard::acquire_for_close(channel).expect("idle");
+        assert!(ticket_view(s, guild, channel, cfg()).is_none());
+        assert!(!admit_reply(s, guild, &cfg(), channel, "hello"));
+        close.forget();
         // Replies don't move it...
         assert_eq!(
             q::fold_messages(Some(WaitingUser), closed, [Participant::Opener]),

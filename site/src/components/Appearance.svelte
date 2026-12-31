@@ -6,7 +6,7 @@
   type Theme = { mode: "custom" | "preset"; presetId: string; colors: Palette; colorScheme: string; shape: Shape };
   type Choice = Pick<Theme, "mode" | "presetId" | "shape"> & Partial<Theme>;
   type Engine = {
-    catalog: { radiusOptions: Record<string, Option>; densityOptions: Record<string, Option>; defaultPreset: string };
+    catalog: { radiusOptions: Record<string, Option>; densityOptions: Record<string, Option>; defaultPreset: string; storageKey?: string };
     listPresets(): (Option & { id: string; colors: Palette })[];
     resolve(theme: Choice | null): Theme;
     load(): Choice | null;
@@ -30,19 +30,48 @@
     draft = { ...theme.colors };
   }
   onMount(() => {
-    function init() {
-      engine = (window as Window & { ModshieldTheme?: Engine }).ModshieldTheme;
-      failed = !engine;
+    /** Picks up the engine if `/theme.js` has run; never reports failure itself. */
+    function tryInit(): boolean {
+      if (engine) return true;
+      const found = (window as Window & { ModshieldTheme?: Engine }).ModshieldTheme;
+      if (!found) return false;
+      engine = found;
+      failed = false;
+      // A lazy picker may have missed storage events before hydration.
+      engine.apply(engine.load() ?? engine.resolve(null));
+      refresh();
+      return true;
+    }
+    /** Deferred scripts have all run by window `load`; only then is a missing engine final. */
+    function settle() {
+      if (!tryInit()) failed = true;
+    }
+    function onReady() {
+      tryInit();
+    }
+    function onStorage(event: StorageEvent) {
+      if (!engine) return;
+      if (event.storageArea && event.storageArea !== window.localStorage) return;
+      const key = engine.catalog.storageKey || "modshield_ui_theme";
+      // `key === null` means localStorage.clear() in another tab.
+      if (event.key !== null && event.key !== key) return;
+      engine.apply(engine.load() ?? engine.resolve(null));
       refresh();
     }
-    if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", init, {once:true});
-    else init();
+    if (!tryInit()) {
+      if (document.readyState === "complete") failed = true;
+      else {
+        document.addEventListener("DOMContentLoaded", onReady, { once: true });
+        window.addEventListener("load", settle, { once: true });
+      }
+    }
     window.addEventListener("modshield-theme-change", refresh);
-    window.addEventListener("storage", refresh);
+    window.addEventListener("storage", onStorage);
     return () => {
-      document.removeEventListener("DOMContentLoaded", init);
+      document.removeEventListener("DOMContentLoaded", onReady);
+      window.removeEventListener("load", settle);
       window.removeEventListener("modshield-theme-change", refresh);
-      window.removeEventListener("storage", refresh);
+      window.removeEventListener("storage", onStorage);
     };
   });
 
@@ -60,7 +89,9 @@
   function applyColors() {
     if (theme) persist({ ...theme, mode:"custom", colors:{...draft} });
   }
-  function hex(value: string) {
+  function hex(raw: string | undefined): string {
+    // The theme engine accepts padded values such as " #123456 ", so trim before validating.
+    const value = typeof raw === "string" ? raw.trim() : "";
     if (/^#[a-f0-9]{6}$/i.test(value)) return value;
     if (/^#[a-f0-9]{3}$/i.test(value)) return value.replace(/[a-f0-9]/gi, "$&$&");
     return "#888888";

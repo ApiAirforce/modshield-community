@@ -199,6 +199,10 @@ pub async fn open_ticket(
 
     match created {
         Ok(ch) => {
+            // Initial tracking is serialized: routing for this channel waits
+            // on the lifecycle lock, so no reply is routed between the opener
+            // mapping and the initial queue state.
+            let tracking = crate::ticket_queue::lifecycle(ch.id.get()).await;
             let now = chrono::Utc::now().timestamp();
             if let Err(e) = store.remember_ticket(&guild, ch.id.get(), opener.get()) {
                 eprintln!("⚠️ tickets remember index failed: {e}");
@@ -215,6 +219,7 @@ pub async fn open_ticket(
                 eprintln!("⚠️ tickets record failed: {e}");
             }
             crate::ticket_queue::on_opened(store, guild_id, ch.id, opener, cfg, member_role_ids);
+            drop(tracking);
             let body = cfg.render_open_with_plan(&mention, Some(&plan));
             let _ = ch.id.say(http, body).await;
         }
