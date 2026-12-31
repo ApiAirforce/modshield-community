@@ -1259,7 +1259,7 @@ function ticketsHelperHtml(canWrite) {
         <code>[{"role_id":"…","priority":100,"name_prefix":"vip","label":"VIP","category_id":"","support_role_id":""}]</code></li>
       <li>Open message may use <code>{user}</code>, <code>{priority}</code>, <code>{label}</code></li>
       <li>Enable + Save — the bot posts the panel within ~60s</li>
-      <li>Optional routing: set <code>queue.enabled</code> and choose separate category IDs for Team, User and Owner in the queue JSON below. Only authorized staff can request or release an owner decision with <code>!ticket status owner</code>, <code>team</code> or <code>user</code>. See the ticket queue guide for permissions.</li>
+      <li>Optional routing: set <code>queue.enabled</code> and choose separate category IDs for Team, User and Owner in the queue JSON below. Only authorized staff can request or release an owner decision with <code>!ticket status owner</code>, <code>team</code> or <code>user</code>. See the <a href="https://modshield.xyz/docs/features/tickets" target="_blank" rel="noopener noreferrer">Tickets docs</a> (Queue routing) for setup and permissions.</li>
       <li>Close with <code>!close</code> in the ticket; transcript goes to the log channel when <code>save_transcript</code> is on</li>
     </ol>
     <p class="desc" style="margin:6px 0 0">Leave <code>panel_message_id</code> empty to (re)post the panel. Clear it and save if you need a new panel message.</p>

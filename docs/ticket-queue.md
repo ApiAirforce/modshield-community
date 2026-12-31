@@ -15,7 +15,9 @@ staff can move a ticket out of it with `!ticket status team|user`.
 
 Not counted: bots, webhooks, system messages, members who are neither the
 opener nor staff, messages with ignored prefixes (`//` by default),
-commands (messages starting with `!`), removed messages and closed tickets.
+commands (messages starting with `!`), removed messages and closed tickets
+(closed in Discord or in the dashboard). Replies sent while a ticket is moving
+are queued and applied in order.
 The queue status is separate from claim / close.
 
 ## Setup
@@ -48,13 +50,23 @@ The queue status is separate from claim / close.
   category unless `move_priority_tickets` is `true` (status is still tracked).
 - Categories must belong to the same server; otherwise the ticket is not
   moved and status is not changed.
+- If the Team category refuses a new ticket (for example, it is full), the
+  ticket opens in the normal category instead.
 
 Ignoring a prefix affects routing only. Messages remain visible to the channel.
 
 ## Commands (in a ticket channel, staff only)
 
 - `!ticket status` — show the current status
-- `!ticket status team|user|owner` — set the status manually
+- `!ticket status team|user|owner` — set the status manually. Repeating the
+  current status moves the ticket back into that status's category (for
+  example, after a category was fixed).
+
+Permissions are checked when the command runs, using the current settings and
+roles.
+
+The command still goes through the moderation filters. A message those filters
+remove is not handled.
 
 ## Notes
 

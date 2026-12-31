@@ -116,18 +116,18 @@ pub async fn open_ticket(
     // configured and valid for this guild; otherwise the usual plan category.
     let queue_cat =
         crate::ticket_queue::initial_category(http, guild_id, cfg, member_role_ids).await;
-    let cat = match queue_cat {
-        Some(c) => c.get(),
-        None => match plan.category_id.trim().parse::<u64>() {
-            Ok(c) if c != 0 => c,
-            _ => {
-                eprintln!(
-                    "⚠️ tickets: no valid category_id (plan={:?})",
-                    plan.category_id
-                );
-                return;
-            }
-        },
+    let plan_cat = plan
+        .category_id
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .filter(|c| *c != 0);
+    let Some(cat) = queue_cat.map(|c| c.get()).or(plan_cat) else {
+        eprintln!(
+            "⚠️ tickets: no valid category_id (plan={:?})",
+            plan.category_id
+        );
+        return;
     };
     let name = cfg.channel_name_with_prefix(display_name, &plan.name_prefix);
     let bot_id = match http.get_current_user().await {
@@ -174,12 +174,30 @@ pub async fn open_ticket(
         });
     }
 
-    let builder = CreateChannel::new(name)
-        .kind(ChannelType::Text)
-        .category(ChannelId::new(cat))
-        .permissions(overwrites);
+    let mut created = guild_id
+        .create_channel(http, channel_builder(&name, cat, &overwrites))
+        .await;
+    // The queue category can pass validation and still refuse the channel
+    // (e.g. category full). Fall back to the normal placement only when Discord
+    // definitively rejected the request; ambiguous failures are not retried so
+    // a ticket is never created twice.
+    let fallback = plan_cat.filter(|c| queue_cat.is_some() && *c != cat);
+    let retry = match &created {
+        Err(e) if fallback.is_some() && crate::ticket_queue::definitively_rejected(e) => {
+            eprintln!(
+                "⚠️ tickets: queue category refused the ticket ({e}); using the default category"
+            );
+            fallback
+        }
+        _ => None,
+    };
+    if let Some(fallback) = retry {
+        created = guild_id
+            .create_channel(http, channel_builder(&name, fallback, &overwrites))
+            .await;
+    }
 
-    match guild_id.create_channel(http, builder).await {
+    match created {
         Ok(ch) => {
             let now = chrono::Utc::now().timestamp();
             if let Err(e) = store.remember_ticket(&guild, ch.id.get(), opener.get()) {
@@ -202,6 +220,17 @@ pub async fn open_ticket(
         }
         Err(e) => eprintln!("⚠️ tickets open failed: {e}"),
     }
+}
+
+fn channel_builder(
+    name: &str,
+    category: u64,
+    overwrites: &[PermissionOverwrite],
+) -> CreateChannel<'static> {
+    CreateChannel::new(name)
+        .kind(ChannelType::Text)
+        .category(ChannelId::new(category))
+        .permissions(overwrites.iter().cloned())
 }
 
 /// Close a ticket channel (caller already verified it's a ticket + close command).

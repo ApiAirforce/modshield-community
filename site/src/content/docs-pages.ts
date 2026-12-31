@@ -522,7 +522,31 @@ export const DOC_PAGES: Record<string, DocPage> = {
   {"role_id":"ROLE_PARTNER","priority":50,"name_prefix":"p","label":"Partner"}
 ]</code></pre>` },
       { h: "Staff inbox", html: `<p>Open tickets appear under Dashboard → Server → <strong>Tickets</strong> (same guild). Staff can filter by status, claim (assignee), set <code>open</code> / <code>claimed</code> / <code>waiting</code> / <code>closed</code>, and add notes. Conversation stays in Discord; <code>!close</code> marks the row closed. Tickets opened before this feature only appear if re-opened after deploy.</p>` },
-      { h: "Configure", html: `<p>Dashboard → Settings → Tickets. Set panel, category, support role, allow-list, priority rules, log channel, and transcripts. Overview: <a href="/features/tickets">Tickets</a>.</p>` },
+      { h: "Queue routing", html: `<p>Optional and off by default. Each open ticket gets a queue status, and the ticket channel can move to a category for that status. Existing ticket settings keep working unchanged.</p>
+<ul>
+<li><strong>Waiting for Team</strong> — the ticket is created or the opener replies</li>
+<li><strong>Waiting for User</strong> — ticket staff post a public reply</li>
+<li><strong>Waiting for Owner</strong> — only when authorized staff run <code>!ticket status owner</code>. Normal messages never leave it. Only authorized staff can release it with <code>!ticket status team</code> or <code>user</code>.</li>
+</ul>
+<p>Not counted: bots, webhooks, system messages, members who are neither the opener nor staff, messages starting with an ignored prefix (<code>//</code> by default) or <code>!</code>, messages removed by moderation filters, and tickets closed in Discord or the dashboard. The queue status is separate from claim and close.</p>` },
+      { h: "Queue setup", html: `<ol>
+<li>Create one category per status you want to route (skip any you don't want moved). The bot needs <strong>Manage Channels</strong> there and in the normal ticket category.</li>
+<li>Dashboard → Settings → Tickets: enable queue routing and choose a different category for Team, User and Owner. In the classic editor, set the <code>queue</code> JSON:</li>
+</ol>
+<pre><code>{
+  "enabled": true,
+  "team_category_id": "CATEGORY_TEAM",
+  "user_category_id": "CATEGORY_USER",
+  "owner_category_id": "CATEGORY_OWNER",
+  "staff_role_ids": ["ROLE_STAFF"],
+  "escalation_role_ids": ["ROLE_LEAD"],
+  "move_priority_tickets": false,
+  "internal_prefixes": ["//"]
+}</code></pre>
+<p><strong>Who may do what:</strong> staff are <code>staff_role_ids</code>, the ticket support role(s) and the server owner. Moving into or out of Waiting for Owner needs a role in <code>escalation_role_ids</code> (empty = server owner only). Authority is checked when the command runs.</p>
+<p><strong>Commands</strong> (staff only, inside the ticket): <code>!ticket status</code> shows the status; <code>!ticket status team|user|owner</code> sets it. Repeating the current status moves the ticket back into its category, for example after you fixed a category.</p>
+<p><strong>Placement:</strong> moving only changes the category. Channel permissions are never edited or synced. Categories must belong to the same server. If the Team category can't take a new ticket (for example, it is full), the ticket opens in the normal category. Tickets under a priority rule with their own category stay there unless <code>move_priority_tickets</code> is on. Tickets opened before routing was enabled are not moved automatically.</p>` },
+      { h: "Configure", html: `<p>Dashboard → Settings → Tickets. Set panel, category, support role, allow-list, priority rules, log channel, transcripts, and optional queue routing. Overview: <a href="/features/tickets">Tickets</a>.</p>` },
     ],
   ),
 

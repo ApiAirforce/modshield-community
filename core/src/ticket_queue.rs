@@ -242,7 +242,9 @@ fn tier_rule<'a>(
     if tier.is_empty() {
         return None;
     }
-    cfg.priority_rules.iter().find(|r| r.role_id.trim() == tier)
+    // Same selection as at open (highest priority, first on ties), so duplicate
+    // role ids resolve to the rule that actually placed the ticket.
+    cfg.matched_rule(&[tier])
 }
 
 /// Category the ticket should sit in for `status`, or `None` = don't move.
@@ -374,6 +376,31 @@ pub fn next_status(current: Option<QueueStatus>, closed: bool, event: QueueEvent
         Transition::Unchanged
     } else {
         Transition::Set(want)
+    }
+}
+
+/// Fold queued regular messages (oldest first) into one transition, so a burst
+/// of replies results in at most one move and one write. Rules per message are
+/// those of [`next_status`] (Waiting for Owner stays sticky, closed tickets and
+/// untracked tickets never change).
+pub fn fold_messages(
+    current: Option<QueueStatus>,
+    closed: bool,
+    participants: impl IntoIterator<Item = Participant>,
+) -> Transition {
+    let mut status = current;
+    for participant in participants {
+        let event = QueueEvent::Message {
+            participant,
+            internal: false,
+        };
+        if let Transition::Set(next) = next_status(status, closed, event) {
+            status = Some(next);
+        }
+    }
+    match status {
+        Some(s) if status != current => Transition::Set(s),
+        _ => Transition::Unchanged,
     }
 }
 
@@ -684,6 +711,73 @@ mod tests {
         c.queue.enabled = true;
         c.enabled = false;
         assert_eq!(target_category(&c, WaitingUser, ""), None);
+    }
+
+    #[test]
+    fn duplicate_tier_role_ids_use_the_winning_rule() {
+        let mut c = cfg();
+        c.priority_rules = vec![
+            TicketPriorityRule {
+                role_id: "9".into(),
+                priority: 10,
+                support_role_id: "901".into(),
+                ..Default::default()
+            },
+            TicketPriorityRule {
+                role_id: "9".into(),
+                priority: 90,
+                category_id: "90".into(),
+                support_role_id: "902".into(),
+                ..Default::default()
+            },
+        ];
+        // Opening picks the priority-90 rule; routing must agree.
+        let opened = c.matched_rule(&["9"]).map(|r| r.support_role_id.clone());
+        assert_eq!(opened.as_deref(), Some("902"));
+        assert_eq!(target_category(&c, WaitingUser, "9"), None);
+        assert!(is_staff(&c, "9", &["902"], false));
+        assert!(!is_staff(&c, "9", &["901"], false));
+        c.queue.move_priority_tickets = true;
+        assert_eq!(target_category(&c, WaitingUser, "9"), Some("12".into()));
+
+        // Ties: the earlier rule wins, both at open and when routing.
+        c.queue.move_priority_tickets = false;
+        c.priority_rules[1].priority = 10;
+        assert_eq!(target_category(&c, WaitingUser, "9"), Some("12".into()));
+        assert!(is_staff(&c, "9", &["901"], false));
+        assert!(!is_staff(&c, "9", &["902"], false));
+    }
+
+    #[test]
+    fn fold_applies_queued_replies_in_order() {
+        use Participant::*;
+        // Staff reply then opener reply: the ticket ends up Waiting for Team.
+        assert_eq!(
+            fold_messages(Some(WaitingTeam), false, [Staff, Opener]),
+            Transition::Unchanged
+        );
+        assert_eq!(
+            fold_messages(Some(WaitingTeam), false, [Opener, Staff]),
+            Transition::Set(WaitingUser)
+        );
+        assert_eq!(
+            fold_messages(Some(WaitingUser), false, [Staff, Other, Opener]),
+            Transition::Set(WaitingTeam)
+        );
+        // Sticky owner, closed and untracked tickets never change.
+        assert_eq!(
+            fold_messages(Some(WaitingOwner), false, [Opener, Staff]),
+            Transition::Unchanged
+        );
+        assert_eq!(
+            fold_messages(Some(WaitingUser), true, [Opener]),
+            Transition::Unchanged
+        );
+        assert_eq!(fold_messages(None, false, [Staff]), Transition::Unchanged);
+        assert_eq!(
+            fold_messages(Some(WaitingTeam), false, std::iter::empty()),
+            Transition::Unchanged
+        );
     }
 
     #[test]

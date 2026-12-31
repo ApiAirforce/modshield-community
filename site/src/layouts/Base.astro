@@ -121,7 +121,7 @@ const homeHref = localized ? localeHref(lang) : "/";
   </head>
 
   <body class:list={[bodyClass || undefined]}>
-    <a class="skip-link" href="#main">{skipLabel}</a>
+    <a class="skip-link" href="#main" lang={c.workflow ? lang : "en"} dir="auto">{skipLabel}</a>
     <header class="nav">
       <div class="wrap nav-in">
         <a class="brand" href={homeHref}>

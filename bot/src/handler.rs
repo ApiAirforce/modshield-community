@@ -159,6 +159,129 @@ impl Handler {
             eprintln!("⚠️ skills: DM reply failed: {e}");
         }
     }
+
+    /// The anti-advertising link / invite filter — runs for every surviving
+    /// human guild message. Returns `true` when the message was removed.
+    async fn link_filter_check(&self, ctx: &Context, message: &Message) -> bool {
+        let Some(msg_guild) = message.guild_id.map(|g| g.get().to_string()) else {
+            return false;
+        };
+        let cfg = LinkFilterConfig::load_for_guild(&*self.store, &msg_guild);
+        if !cfg.enabled {
+            return false;
+        }
+        let channel_id = message.channel_id.get().to_string();
+        if cfg.exempt_channel_ids.iter().any(|c| c == &channel_id) {
+            return false;
+        }
+        let author_id = message.author.id.get().to_string();
+
+        // Exemptions: bot owners (config), exempt roles, per-(user, channel).
+        let is_owner = self.config.is_owner(&author_id);
+        let has_exempt_role = message.member.as_ref().is_some_and(|m| {
+            m.roles.iter().any(|r| {
+                cfg.exempt_role_ids
+                    .iter()
+                    .any(|er| er == &r.get().to_string())
+            })
+        });
+        let user_channel_exempt = cfg.is_user_channel_exempt(&author_id, &channel_id);
+        if is_owner || has_exempt_role || user_channel_exempt {
+            return false;
+        }
+
+        let threshold = cfg.threshold_for(&author_id);
+        let offenders = offending_hosts(&message.content, &cfg.whitelist);
+        // The Discord-invite sub-filter is independent of the host whitelist: a
+        // server invite for any guild other than ours (or an allowlisted
+        // partner) is advertising too, even when discord.gg is whitelisted.
+        let offending_invite = if cfg.filter_invites {
+            crate::invite_filter::first_offending_invite(
+                ctx,
+                &message.content,
+                &cfg,
+                &self.invite_cache,
+            )
+            .await
+        } else {
+            None
+        };
+        if offenders.is_empty() && offending_invite.is_none() {
+            return false;
+        }
+
+        // 1) delete the offending message (needs Manage Messages).
+        let _ = message.delete(&ctx.http).await;
+
+        // 2) record the strike (atomic + decay-aware).
+        let reason = match offending_invite.as_deref() {
+            Some(form) if offenders.is_empty() => {
+                format!("ad: non-whitelisted Discord invite {form}")
+            }
+            Some(form) => {
+                format!("ad: links {} + Discord invite {form}", offenders.join(", "))
+            }
+            None => format!("ad link: {}", offenders.join(", ")),
+        };
+        let new_count = self
+            .store
+            .record_link_strike_in(
+                &msg_guild,
+                &author_id,
+                &reason,
+                Utc::now().timestamp(),
+                cfg.decay_days,
+            )
+            .unwrap_or(0);
+        println!("🔗 link-filter: removed message from {author_id} (strike {new_count}/{threshold}) — {reason}");
+
+        // 3) private DM notice.
+        if cfg.warn_user {
+            if let Ok(dm) = message.author.create_dm_channel(&ctx.http).await {
+                let hit = new_count >= threshold;
+                let _ = dm
+                    .say(
+                        &ctx.http,
+                        format!(
+                            "🚫 Your message was removed — links to non-approved sites aren't allowed here. Strike {new_count}/{threshold}.{}",
+                            if hit { " You have been restricted." } else { "" }
+                        ),
+                    )
+                    .await;
+            }
+        }
+
+        // 4) auto-jail at threshold: prefer the real jail; otherwise fall back to
+        //    simply adding the link-filter's own jail role.
+        if new_count >= threshold {
+            if let Some(gid) = message.guild_id {
+                let jailed = jail::try_jail(
+                    ctx,
+                    &self.store,
+                    gid,
+                    message.author.id,
+                    "link filter: repeated non-whitelisted links",
+                    "link-filter",
+                )
+                .await;
+                if !jailed && !cfg.jail_role_id.is_empty() {
+                    if let Ok(rid) = cfg.jail_role_id.parse::<u64>() {
+                        match ctx
+                            .http
+                            .add_member_role(gid, message.author.id, RoleId::new(rid), Some("link-filter: strike threshold"))
+                            .await
+                        {
+                            Ok(()) => println!("🔒 link-filter: added jail role {rid} to {author_id}"),
+                            Err(e) => eprintln!(
+                                "❌ link-filter: FAILED to add jail role {rid} to {author_id}: {e} — check Manage Roles + role hierarchy"
+                            ),
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
 }
 
 #[async_trait]
@@ -501,23 +624,25 @@ impl EventHandler for Handler {
         if self.ticket_close_maybe(&ctx, &message).await {
             return;
         }
-        // Staff-only `!ticket status …` inside a ticket (queue enabled only).
-        if crate::ticket_queue::on_command(&ctx, &self.store, &message).await {
-            return;
+        // Staff-only `!ticket status …` inside a ticket (queue enabled only). It
+        // still passes every message-removal filter below and is handled at the
+        // end; like before, it skips the non-moderation side effects.
+        let ticket_status_cmd = crate::ticket_queue::is_status_command(&self.store, &message);
+        if !ticket_status_cmd {
+            self.temp_vc_command(&ctx, &message).await;
+            if let Some(gid) = message.guild_id {
+                self.watchlist_alert(
+                    &ctx,
+                    &gid.get().to_string(),
+                    message.author.id,
+                    "message",
+                    Some(message.channel_id),
+                )
+                .await;
+            }
+            // Sticky re-post after a human message (async, non-blocking for filters).
+            self.sticky_refresh(&ctx, &message).await;
         }
-        self.temp_vc_command(&ctx, &message).await;
-        if let Some(gid) = message.guild_id {
-            self.watchlist_alert(
-                &ctx,
-                &gid.get().to_string(),
-                message.author.id,
-                "message",
-                Some(message.channel_id),
-            )
-            .await;
-        }
-        // Sticky re-post after a human message (async, non-blocking for filters).
-        self.sticky_refresh(&ctx, &message).await;
         // Cross-channel flood / raid filter runs first (its own config + gates).
         // If it acted on this message, we're done.
         if self.flood_check(&ctx, &message).await {
@@ -535,132 +660,26 @@ impl EventHandler for Handler {
         if self.ai_check(&ctx, &message).await {
             return;
         }
-        // Ticket queue routing for surviving messages (no-op unless enabled).
+        if !ticket_status_cmd {
+            // Leveling: award XP for this surviving message (opt-in, never blocks).
+            // Runs after the delete-filters so removed spam earns nothing.
+            self.award_xp(&ctx, &message).await;
+            // Community activity counters (Plan 23) — same survival path as XP.
+            self.track_activity_message(&message);
+            // Custom commands / auto-responder (opt-in, only ever posts a reply).
+            self.custom_commands(&ctx, &message).await;
+        }
+        // Link / invite filter (deletes offending messages).
+        if self.link_filter_check(&ctx, &message).await {
+            return;
+        }
+        // Ticket queue: status commands and routing only see messages that every
+        // enabled removal filter kept (no-op unless the queue is enabled).
+        if ticket_status_cmd {
+            crate::ticket_queue::on_command(&ctx, &self.store, &message).await;
+            return;
+        }
         crate::ticket_queue::on_reply(&ctx, &self.store, &message).await;
-        // Leveling: award XP for this surviving message (opt-in, never blocks).
-        // Runs after the delete-filters so removed spam earns nothing.
-        self.award_xp(&ctx, &message).await;
-        // Community activity counters (Plan 23) — same survival path as XP.
-        self.track_activity_message(&message);
-        // Custom commands / auto-responder (opt-in, only ever posts a reply).
-        self.custom_commands(&ctx, &message).await;
-        let Some(msg_guild) = message.guild_id.map(|g| g.get().to_string()) else {
-            return;
-        };
-        let cfg = LinkFilterConfig::load_for_guild(&*self.store, &msg_guild);
-        if !cfg.enabled {
-            return;
-        }
-        let channel_id = message.channel_id.get().to_string();
-        if cfg.exempt_channel_ids.iter().any(|c| c == &channel_id) {
-            return;
-        }
-        let author_id = message.author.id.get().to_string();
-
-        // Exemptions: bot owners (config), exempt roles, per-(user, channel).
-        let is_owner = self.config.is_owner(&author_id);
-        let has_exempt_role = message.member.as_ref().is_some_and(|m| {
-            m.roles.iter().any(|r| {
-                cfg.exempt_role_ids
-                    .iter()
-                    .any(|er| er == &r.get().to_string())
-            })
-        });
-        let user_channel_exempt = cfg.is_user_channel_exempt(&author_id, &channel_id);
-        if is_owner || has_exempt_role || user_channel_exempt {
-            return;
-        }
-
-        let threshold = cfg.threshold_for(&author_id);
-        let offenders = offending_hosts(&message.content, &cfg.whitelist);
-        // The Discord-invite sub-filter is independent of the host whitelist: a
-        // server invite for any guild other than ours (or an allowlisted
-        // partner) is advertising too, even when discord.gg is whitelisted.
-        let offending_invite = if cfg.filter_invites {
-            crate::invite_filter::first_offending_invite(
-                &ctx,
-                &message.content,
-                &cfg,
-                &self.invite_cache,
-            )
-            .await
-        } else {
-            None
-        };
-        if offenders.is_empty() && offending_invite.is_none() {
-            return;
-        }
-
-        // 1) delete the offending message (needs Manage Messages).
-        let _ = message.delete(&ctx.http).await;
-
-        // 2) record the strike (atomic + decay-aware).
-        let reason = match offending_invite.as_deref() {
-            Some(form) if offenders.is_empty() => {
-                format!("ad: non-whitelisted Discord invite {form}")
-            }
-            Some(form) => {
-                format!("ad: links {} + Discord invite {form}", offenders.join(", "))
-            }
-            None => format!("ad link: {}", offenders.join(", ")),
-        };
-        let new_count = self
-            .store
-            .record_link_strike_in(
-                &msg_guild,
-                &author_id,
-                &reason,
-                Utc::now().timestamp(),
-                cfg.decay_days,
-            )
-            .unwrap_or(0);
-        println!("🔗 link-filter: removed message from {author_id} (strike {new_count}/{threshold}) — {reason}");
-
-        // 3) private DM notice.
-        if cfg.warn_user {
-            if let Ok(dm) = message.author.create_dm_channel(&ctx.http).await {
-                let hit = new_count >= threshold;
-                let _ = dm
-                    .say(
-                        &ctx.http,
-                        format!(
-                            "🚫 Your message was removed — links to non-approved sites aren't allowed here. Strike {new_count}/{threshold}.{}",
-                            if hit { " You have been restricted." } else { "" }
-                        ),
-                    )
-                    .await;
-            }
-        }
-
-        // 4) auto-jail at threshold: prefer the real jail; otherwise fall back to
-        //    simply adding the link-filter's own jail role.
-        if new_count >= threshold {
-            if let Some(gid) = message.guild_id {
-                let jailed = jail::try_jail(
-                    &ctx,
-                    &self.store,
-                    gid,
-                    message.author.id,
-                    "link filter: repeated non-whitelisted links",
-                    "link-filter",
-                )
-                .await;
-                if !jailed && !cfg.jail_role_id.is_empty() {
-                    if let Ok(rid) = cfg.jail_role_id.parse::<u64>() {
-                        match ctx
-                            .http
-                            .add_member_role(gid, message.author.id, RoleId::new(rid), Some("link-filter: strike threshold"))
-                            .await
-                        {
-                            Ok(()) => println!("🔒 link-filter: added jail role {rid} to {author_id}"),
-                            Err(e) => eprintln!(
-                                "❌ link-filter: FAILED to add jail role {rid} to {author_id}: {e} — check Manage Roles + role hierarchy"
-                            ),
-                        }
-                    }
-                }
-            }
-        }
     }
 
     async fn reaction_add(&self, ctx: Context, reaction: Reaction) {

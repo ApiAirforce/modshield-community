@@ -1721,6 +1721,7 @@ export const FEATURE_PAGES: FeaturePage[] = [
       "Role allow-list",
       "Priority rules",
       "Private channels",
+      "Opt-in queue routing",
       "!close + transcripts",
     ],
     benefits: [
@@ -1747,6 +1748,10 @@ export const FEATURE_PAGES: FeaturePage[] = [
         body: "Matching priority rules pick category, channel name prefix, support role, and label (highest priority wins).",
       },
       {
+        title: "Optional: queue routing",
+        body: "Turn it on to sort tickets by who should answer next: Waiting for Team, Waiting for User, or Waiting for Owner. Each status can have its own category. Owner decisions are set only by authorized staff.",
+      },
+      {
         title: "3. Close + transcript",
         body: "!close archives the flow. With transcripts on, a text history (up to 500 messages) can post to a log channel.",
       },
@@ -1766,6 +1771,7 @@ export const FEATURE_PAGES: FeaturePage[] = [
       "Support role",
       "Log channel",
       "Transcripts on/off",
+      "Queue routing categories and escalation roles (opt-in)",
     ],
     platforms: "Discord-oriented ticket channels. Off by default.",
     faq: [

@@ -8650,6 +8650,21 @@ mod tests {
             delopay: DeloPayClient::new(client, DeloPayConfig::default()),
             slack: None,
         };
+        let token = random_token();
+        put_session(
+            &state,
+            &token,
+            Session {
+                account_id: "router-test".into(),
+                display_name: "Test member".into(),
+                guilds: vec![],
+                expires_unix: chrono::Utc::now().timestamp() + 3600,
+                impersonator_id: None,
+                impersonator_name: None,
+                impersonation_via: None,
+                guilds_refreshed_unix: chrono::Utc::now().timestamp(),
+            },
+        );
         // Exercise both the classic 404 and the dashboard's SPA fallback.
         for ui_dir in [None, Some(db_path.with_extension("dist"))] {
             let app = dashboard_router(state.clone(), ui_dir);
@@ -8673,6 +8688,17 @@ mod tests {
                     assert_eq!(h[header::X_FRAME_OPTIONS], "SAMEORIGIN");
                 }
             }
+            let req = Request::get("/api/me")
+                .header(header::COOKIE, format!("session={token}"))
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let res = app.oneshot(req).await.unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            assert_eq!(res.headers()[header::CACHE_CONTROL], "no-store");
+            assert_eq!(res.headers()[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+            let body = axum::body::to_bytes(res.into_body(), 65536).await.unwrap();
+            let data: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(data["user"]["id"], "router-test");
         }
         drop(state);
         std::fs::remove_file(db_path).unwrap();
