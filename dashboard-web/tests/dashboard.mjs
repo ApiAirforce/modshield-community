@@ -23,14 +23,22 @@ const series = {total:30,daily_new:values,cumulative:[1,4,6,11,15,23,30],new_7d:
 const activity = {enabled:true,messages_total:30,voice_seconds_total:0,joins:0,leaves:0,net:0,
   messages_daily:values,joins_daily:values,leaves_daily:values,net_daily:values,
   top_messagers:[],top_voice:[],top_helpers:[],top_channels:[]};
-const guildMetrics = {...timeline,activity,
+const guildMetrics = {...timeline,activity,insights_max_days:30,
   moderation:{cases_total:30,cases_in_window:30,human_cases:30,automated_cases:0,active_strikes:0,
     active_jails:0,by_action:{warn:30},top_moderators:[],cases_daily:values},
   kpis:{cases:30,strikes:0,jails:0,messages:30,joins:0,leaves:0,net:0,voice_hours:0}};
 const instanceMetrics = {...timeline,accounts:series,teams:series,servers:series,leads:series,
   kpis:{accounts:30,operators:1,disabled_accounts:0,teams:30,servers:30,active_sessions:1,leads:30},
   by_provider:{discord:30},by_platform:{discord:30},by_lead_status:{open:30},recent_accounts:[],recent_leads:[]};
+// Non-default saved layouts, shaped like Axum's `{ source: "server", layout }` response.
+const guildLayout = {source:"server", layout:{days:14, widgets:[
+  {id:"g-voice", type:"voice", size:"sm"}, {id:"g-cases", type:"cases_trend", size:"lg"},
+]}};
+const adminLayout = {source:"server", layout:{days:90, widgets:[
+  {id:"w-plat", type:"platforms", size:"sm"}, {id:"w-acc", type:"account_growth", size:"lg"},
+]}};
 let retryMetrics = true;
+const metricDays = [];
 const calls = [];
 const errors = [];
 let loggedIn = false;
@@ -60,6 +68,10 @@ async function respond(route) {
     return loggedIn ? send({}) : send({error:"Invalid login"}, 401);
   }
   if (path === "/api/logout") { loggedIn = false; return send({}); }
+  if (path === "/api/me/name" && request.method() === "PUT") {
+    user.name = request.postDataJSON().display_name;
+    return send({});
+  }
   if (path === "/api/alerts/unread-count") return send({unread:2});
   if (path === "/api/alerts") return send({alerts:[]});
   if (path === "/api/teams") return send([{...team, server_count:1, member_count:1}]);
@@ -76,7 +88,10 @@ async function respond(route) {
   ]});
   if (path.endsWith("/discord/roles")) return send({roles:[{id:"12",name:"Staff"}]});
   if (path.endsWith("/tickets")) return send([{id:1,label:"Example support case",opener_id:"55",status:"open",channel_id:"100",created_unix:1700000000}]);
+  if (path.endsWith("/metrics")) metricDays.push(url.searchParams.get("days"));
   if (path === "/api/admin/metrics") return send(instanceMetrics);
+  if (request.method() === "GET" && path === "/api/admin/dashboard-layout") return send(adminLayout);
+  if (request.method() === "GET" && path.endsWith("/widget-layout")) return send(guildLayout);
   if (path.endsWith("/metrics")) {
     if (retryMetrics) { retryMetrics = false; return send({error:"No metrics available"}, 503); }
     return send(guildMetrics);
@@ -99,6 +114,24 @@ const shot = async name => {
 async function width(label) {
   const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
   assert.ok(overflow <= 1, label + " overflow by " + overflow);
+}
+// Assert the saved server layout (widget count, widget, time range) rather than the default.
+async function restoredLayout(days, widget) {
+  await page.locator("main svg[role=img]").first().waitFor();
+  await page.getByText(widget,{exact:true}).first().waitFor();
+  assert.equal(await page.getByRole("button",{name:"Remove widget",exact:true}).count(), 2);
+  assert.equal(await page.getByRole("button",{name:days + "d",exact:true}).getAttribute("aria-pressed"), "true");
+  assert.equal(metricDays.at(-1), String(days));
+}
+const ticketsOption = /^Tickets .*Channels|^Tickets .*Community|^Tickets .*Settings/i;
+const headerHas = text => page.waitForFunction(t => document.querySelector("header")?.textContent?.includes(t), text);
+async function saveDisplayName(next) {
+  await page.locator("#dn").fill(next);
+  await Promise.all([
+    page.waitForResponse(r => new URL(r.url()).pathname === "/api/me"),
+    page.locator("#dn").press("Enter"),
+  ]);
+  await headerHas(next);
 }
 
 try {
@@ -123,8 +156,8 @@ try {
   await page.reload();
   await page.getByText("Example support case").first().waitFor();
   await page.keyboard.press("Control+k");
-  await page.getByRole("combobox").fill("tickets");
-  await page.getByRole("option",{name:/^Tickets .*Channels|^Tickets .*Community|^Tickets .*Settings/i}).first().click();
+  await page.getByRole("dialog").getByRole("combobox").fill("tickets");
+  await page.getByRole("option",{name:ticketsOption}).first().click();
   const owner = page.locator("select#queue_owner_category_id");
   await owner.waitFor();
   assert.equal(await owner.locator("option").count(),4);
@@ -145,7 +178,9 @@ try {
   await page.getByRole("navigation",{name:"Server sections"}).getByRole("button",{name:/^analytics$/i}).click();
   await page.waitForFunction(() => document.body.innerText.includes("No metrics available"));
   await page.getByRole("button",{name:"Refresh",exact:true}).click();
-  await page.locator("main svg[role=img]").first().waitFor();
+  await restoredLayout(14, "Voice activity");
+  await page.reload();
+  await restoredLayout(14, "Voice activity");
   await width("mobile analytics");
   await page.setViewportSize({width:320,height:710});
   await width("compact analytics");
@@ -157,11 +192,58 @@ try {
   await page.getByRole("dialog").waitFor({state:"hidden"});
   await page.goBack();
   await owner.waitFor();
+
+  // A hashless settings URL selects Backup & recovery for writers, including after Back.
+  const sectionNav = page.getByRole("navigation",{name:"Settings sections"});
+  const tools = sectionNav.getByRole("button",{name:"Backup & recovery",exact:true});
+  const toolsActive = async () => {
+    await page.getByText("Config templates",{exact:true}).first().waitFor();
+    await owner.waitFor({state:"detached"});
+    assert.equal(await tools.getAttribute("aria-current"), "page");
+  };
+  await page.getByRole("navigation",{name:"Server sections"}).getByRole("button",{name:/^settings$/i}).click();
+  assert.equal(new URL(page.url()).hash, "");
+  await toolsActive();
+  await page.keyboard.press("Control+k");
+  await page.getByRole("dialog").getByRole("combobox").fill("tickets");
+  await page.getByRole("option",{name:ticketsOption}).first().click();
+  await owner.waitFor();
+  await page.goBack();
+  assert.equal(new URL(page.url()).hash, "");
+  await toolsActive();
+  await page.goForward();
+  await owner.waitFor();
+  await page.goto(origin + "/servers/123#not-a-section");
+  await toolsActive();
+
+  // Read-only members get the first section, never Backup & recovery.
+  team.role = "member";
+  await page.goto(origin + "/servers/123");
+  await sectionNav.locator("[aria-current=page]").first().waitFor();
+  assert.equal(await tools.count(), 0);
+  assert.equal(await page.getByText("Config templates",{exact:true}).count(), 0);
+  team.role = "owner";
+  await page.goto(origin + "/servers/123");
+  await toolsActive();
   await nav("Teams");
   await heading("Teams");
   await page.goto(origin + "/teams/7");
   await heading("Team settings");
   await nav("Account");
+  await heading("Account");
+
+  // Same-account session refresh keeps the mounted view and its drafts.
+  const newPassword = page.getByLabel("New password",{exact:true});
+  await newPassword.fill("draft-password");
+  await saveDisplayName("Morgan Lee");
+  assert.equal(await newPassword.inputValue(), "draft-password");
+  assert.equal(new URL(page.url()).pathname, "/account");
+  // A refresh that returns a different account resets the view.
+  user.id = "2";
+  await saveDisplayName("Riley");
+  await page.waitForFunction(() => document.querySelector("input[aria-label='New password']")?.value === "");
+  user.id = "1";
+  await saveDisplayName("Morgan");
   await heading("Account");
   await nav("Alerts");
   await heading("Alerts");
@@ -173,7 +255,10 @@ try {
   await page.setViewportSize({width:1440,height:940});
   await page.goto(origin + "/admin");
   await heading("Instance control");
-  await page.locator("main svg[role=img]").first().waitFor();
+  await restoredLayout(90, "Server platforms");
+  await page.reload();
+  await heading("Instance control");
+  await restoredLayout(90, "Server platforms");
   await shot("operator");
 
   await page.getByRole("tab",{name:"Accounts", exact:true}).click();

@@ -11,6 +11,7 @@
     "preview": "astro preview",
     "check": "astro sync && svelte-check --tsconfig ./tsconfig.json",
     "test": "node --experimental-strip-types --test tests/*.test.mjs",
+    "test:axum": "cargo test --locked --manifest-path ../bot/Cargo.toml dashboard_astro_build -- --ignored",
     "test:browser": "node tests/dashboard.mjs"
   },
   "dependencies": {

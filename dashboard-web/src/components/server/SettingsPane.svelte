@@ -85,9 +85,13 @@
     untrack(() => void reloadConfig());
   });
 
+  // Follow the hash (including Back/Forward). A missing or unknown hash selects
+  // the default section: Backup & recovery for writers, else the first section.
+  // Never rewrites history; selectSection owns URL updates.
   $effect(() => {
-    const key = route.hash.slice(1);
-    if (!key || !sections.some(section => section.key === key)) return;
+    const hashKey = route.hash.slice(1);
+    const fallback: string = canWrite ? TOOLS : sections[0]?.key || "brand";
+    const key = hashKey && sections.some(section => section.key === hashKey) ? hashKey : fallback;
     untrack(() => {
       if (key !== active) {
         active = key;

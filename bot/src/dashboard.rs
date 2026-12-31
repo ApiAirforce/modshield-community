@@ -849,7 +849,7 @@ fn dashboard_router(state: AppState, ui_dir: Option<PathBuf>) -> Router {
     let app = match ui_dir {
         Some(dir) => app
             .nest_service("/assets", ServeDir::new(dir.join("assets")))
-            .fallback(get(next_spa_fallback)),
+            .fallback(get(move |uri: Uri| next_spa_fallback(uri, dir))),
         None => app,
     };
     app.with_state(state).layer(axum::middleware::from_fn(
@@ -857,7 +857,7 @@ fn dashboard_router(state: AppState, ui_dir: Option<PathBuf>) -> Router {
     ))
 }
 
-/// `DASHBOARD_UI=next` enables the Svelte app from `dashboard-web/dist` when present.
+/// `DASHBOARD_UI=next` enables the Astro/Svelte app from `dashboard-web/dist` when present.
 fn next_ui_requested() -> bool {
     std::env::var("DASHBOARD_UI")
         .map(|v| {
@@ -874,7 +874,7 @@ fn next_ui_active() -> bool {
             .unwrap_or(false)
 }
 
-/// Resolve static Astro build output. Override with `DASHBOARD_NEXT_DIR`.
+/// Resolve the dashboard build output. Override with `DASHBOARD_NEXT_DIR`.
 fn resolve_next_ui_dir() -> Option<PathBuf> {
     if let Ok(p) = std::env::var("DASHBOARD_NEXT_DIR") {
         let pb = PathBuf::from(p.trim());
@@ -895,15 +895,12 @@ async fn ui_index() -> Response {
     legacy_index().await.into_response()
 }
 
-/// SPA fallback for dashboard routes (`/teams`, `/servers/…`). Never hijacks `/api/*`.
-async fn next_spa_fallback(uri: Uri) -> Response {
+/// SPA fallback for nested dashboard paths (`/teams`, `/servers/…`). Never hijacks `/api/*`.
+async fn next_spa_fallback(uri: Uri, dist: PathBuf) -> Response {
     let path = uri.path();
     if path.starts_with("/api") {
         return (StatusCode::NOT_FOUND, Json(json!({ "error": "not found" }))).into_response();
     }
-    let Some(dist) = resolve_next_ui_dir() else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
     let rel = path.trim_start_matches('/');
     if !rel.is_empty() && !rel.contains("..") {
         let candidate = dist.join(rel);
@@ -8653,11 +8650,7 @@ fn urlencode(s: &str) -> String {
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn dashboard_policy_covers_ui_api_and_missing_routes() {
-        use axum::http::{header, Request, StatusCode};
-        use tower::ServiceExt;
-
+    fn test_dashboard_state() -> (AppState, PathBuf) {
         let db_path = std::env::temp_dir().join(format!(
             "modshield-router-{}-{}.redb",
             std::process::id(),
@@ -8680,6 +8673,81 @@ mod tests {
             delopay: DeloPayClient::new(client, DeloPayConfig::default()),
             slack: None,
         };
+        (state, db_path)
+    }
+
+    // Run after `npm run build` in dashboard-web. No Discord token or network required.
+    #[tokio::test]
+    #[ignore = "requires the generated dashboard-web/dist (npm run test:axum)"]
+    async fn dashboard_astro_build() {
+        use axum::http::{header, Request};
+        use tower::ServiceExt;
+
+        let dist = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../dashboard-web/dist");
+        let index =
+            std::fs::read_to_string(dist.join("index.html")).expect("build dashboard-web first");
+        let (state, db_path) = test_dashboard_state();
+        let app = dashboard_router(state, Some(dist.clone()));
+        let get_file = |path: &str, mime: &'static str| {
+            let router = app.clone();
+            let req = Request::get(path).body(axum::body::Body::empty()).unwrap();
+            async move {
+                let res = router.oneshot(req).await.unwrap();
+                assert_eq!(res.status(), StatusCode::OK);
+                assert!(res.headers()[header::CONTENT_TYPE]
+                    .to_str()
+                    .unwrap()
+                    .contains(mime));
+                axum::body::to_bytes(res.into_body(), 8 * 1024 * 1024)
+                    .await
+                    .unwrap()
+            }
+        };
+        for path in ["/teams/7", "/servers/42/tickets"] {
+            assert_eq!(
+                &get_file(path, "text/html").await[..],
+                index.as_bytes(),
+                "{path}"
+            );
+        }
+        let mut styles = 0;
+        let mut modules = 0;
+        // Include Astro's component-url and renderer-url as well as href and src.
+        for path in index
+            .split('"')
+            .filter(|v| v.starts_with('/') && !v.starts_with("//"))
+        {
+            let mime = if path.ends_with(".js") {
+                if path.starts_with("/assets/") {
+                    modules += 1;
+                }
+                "javascript"
+            } else if path.ends_with(".css") {
+                styles += 1;
+                "text/css"
+            } else if path.ends_with(".svg") {
+                "image/svg+xml"
+            } else {
+                continue;
+            };
+            let expected = std::fs::read(dist.join(&path[1..])).unwrap();
+            assert!(!expected.is_empty(), "{path}");
+            assert_eq!(&get_file(path, mime).await[..], &expected[..], "{path}");
+        }
+        assert!(
+            styles > 0 && modules >= 2,
+            "missing stylesheet or Astro modules"
+        );
+        drop(app);
+        std::fs::remove_file(db_path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn dashboard_policy_covers_ui_api_and_missing_routes() {
+        use axum::http::{header, Request, StatusCode};
+        use tower::ServiceExt;
+
+        let (state, db_path) = test_dashboard_state();
         let token = random_token();
         put_session(
             &state,
@@ -8696,8 +8764,33 @@ mod tests {
             },
         );
         // Exercise both the classic 404 and the dashboard's SPA fallback.
-        for ui_dir in [None, Some(db_path.with_extension("dist"))] {
+        let dist = db_path.with_extension("dist");
+        std::fs::create_dir(&dist).unwrap();
+        std::fs::create_dir(dist.join("assets")).unwrap();
+        let html = r#"<script src="/assets/dashboard.js"></script>"#;
+        let js = "window.dashboardReady = true;";
+        std::fs::write(dist.join("index.html"), html).unwrap();
+        std::fs::write(dist.join("assets/dashboard.js"), js).unwrap();
+        for ui_dir in [None, Some(dist.clone())] {
+            let next = ui_dir.is_some();
             let app = dashboard_router(state.clone(), ui_dir);
+            if next {
+                for (path, expected, mime) in [
+                    ("/teams/7", html, "text/html"),
+                    ("/servers/42/tickets", html, "text/html"),
+                    ("/assets/dashboard.js", js, "javascript"),
+                ] {
+                    let req = Request::get(path).body(axum::body::Body::empty()).unwrap();
+                    let res = app.clone().oneshot(req).await.unwrap();
+                    assert_eq!(res.status(), StatusCode::OK, "{path}");
+                    assert!(res.headers()[header::CONTENT_TYPE]
+                        .to_str()
+                        .unwrap()
+                        .contains(mime));
+                    let body = axum::body::to_bytes(res.into_body(), 4096).await.unwrap();
+                    assert_eq!(&body[..], expected.as_bytes(), "{path}");
+                }
+            }
             for (path, status) in [
                 ("/legacy", StatusCode::OK),
                 ("/api/me", StatusCode::UNAUTHORIZED),
@@ -8735,6 +8828,7 @@ mod tests {
             assert_eq!(data["user"]["id"], "router-test");
         }
         drop(state);
+        std::fs::remove_dir_all(dist).unwrap();
         std::fs::remove_file(db_path).unwrap();
     }
 

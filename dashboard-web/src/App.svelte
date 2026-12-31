@@ -28,7 +28,11 @@
     catch { return ""; }
   }
   const member = $derived(auth.me?.user);
-  const page = $derived(member ? selectPage(route.pathname, member.is_operator) : null);
+  // Depend only on primitives so a same-account session refresh, which replaces
+  // the user object, reuses the import promise and keeps the view mounted.
+  const memberId = $derived(member?.id);
+  const operator = $derived(!!member?.is_operator);
+  const page = $derived(memberId !== undefined ? selectPage(route.pathname, operator) : null);
   const id = $derived(parseId(route.pathname));
   $effect(() => {
     if (member && (!page || (/^\/(teams|servers)\//.test(route.pathname) && !id))) navigate("/", true);
@@ -59,7 +63,7 @@
     {@render failed()}
   {/await}
 {:else}
-  {#key member.id}
+  {#key memberId}
     <Layout>
       {#key route.pathname}
         {#if page}

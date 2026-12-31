@@ -19,10 +19,11 @@ Open [the local dashboard](http://127.0.0.1:5173). By default Astro proxies /api
 npm run check
 npm test
 npm run build
+npm run test:axum
 CHROMEBIN=/path/to/chromium npm run test:browser
 ```
 
-The browser test uses a local Chromium executable and synthetic data. It intercepts all requests. No bot token, accounts or network services are required. The test runs against the built files and covers login, direct links, permissions, ticket settings, mobile navigation, the operator console and logout.
+The Axum test loads nested dashboard pages and checks that every generated script, stylesheet and icon in the entry document is served with the right bytes and MIME type. The browser test uses a local Chromium executable and synthetic data. It intercepts all requests. No bot token, accounts or network services are required. The test runs against the built files and covers login, direct links, permissions, ticket settings, mobile navigation, the operator console and logout.
 
 ## Serving the dashboard
 
