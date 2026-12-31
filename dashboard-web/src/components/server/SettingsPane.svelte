@@ -45,6 +45,7 @@
   let draft = $state.raw<Record<string, unknown>>({});
   let msg = $state("");
   let cfgSeq = 0;
+  let editorRevision = $state(0);
 
   /** Rebuild the editable draft from the loaded config for the active section. */
   function syncDraft() {
@@ -74,6 +75,7 @@
     if (mine !== cfgSeq) return;
     if (r.ok) {
       cfg = r.body;
+      editorRevision++;
       syncDraft();
     } else toast(r.body.error || "failed to load config", "err");
   }
@@ -257,7 +259,7 @@
           </CardDescription>
         </CardHeader>
         <CardContent class="space-y-0 divide-y divide-border">
-          {#key active}
+          {#key active + ":" + editorRevision}
             {#each Object.entries(draft) as [key, value] (key)}
               <FieldEditor
                 fieldKey={key}

@@ -626,20 +626,22 @@ impl EventHandler for Handler {
         }
         // Staff-only `!ticket status …` inside a ticket (queue enabled only). It
         // still passes every message-removal filter below and is handled at the
-        // end; like before, it skips the non-moderation side effects.
+        // end. Watchlist alerts must still run even when the command is denied.
         let ticket_status_cmd = crate::ticket_queue::is_status_command(&self.store, &message);
         if !ticket_status_cmd {
             self.temp_vc_command(&ctx, &message).await;
-            if let Some(gid) = message.guild_id {
-                self.watchlist_alert(
-                    &ctx,
-                    &gid.get().to_string(),
-                    message.author.id,
-                    "message",
-                    Some(message.channel_id),
-                )
-                .await;
-            }
+        }
+        if let Some(gid) = message.guild_id {
+            self.watchlist_alert(
+                &ctx,
+                &gid.get().to_string(),
+                message.author.id,
+                "message",
+                Some(message.channel_id),
+            )
+            .await;
+        }
+        if !ticket_status_cmd {
             // Sticky re-post after a human message (async, non-blocking for filters).
             self.sticky_refresh(&ctx, &message).await;
         }

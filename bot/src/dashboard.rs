@@ -3493,10 +3493,40 @@ async fn patch_support_ticket(
     Json(b): Json<TicketPatchBody>,
 ) -> ApiResult {
     authorize(&st, &headers, &guild, Access::Moderate)?;
-    let mut t = st
-        .store
-        .get_support_ticket(&guild, ticket_id)
-        .ok_or_else(|| deny(StatusCode::NOT_FOUND, "ticket not found"))?;
+    apply_ticket_patch(&st.store, &guild, ticket_id, b).await
+}
+
+#[cfg(test)]
+pub(crate) async fn test_close_ticket(store: &RedbStore, guild: &str, ticket_id: u64) {
+    let body: TicketPatchBody = serde_json::from_str(r#"{"status":"closed"}"#).unwrap();
+    let _ = apply_ticket_patch(store, guild, ticket_id, body)
+        .await
+        .unwrap();
+}
+
+async fn apply_ticket_patch(
+    store: &RedbStore,
+    guild: &str,
+    ticket_id: u64,
+    b: TicketPatchBody,
+) -> ApiResult {
+    let lookup = || {
+        store
+            .get_support_ticket(guild, ticket_id)
+            .ok_or_else(|| deny(StatusCode::NOT_FOUND, "ticket not found"))
+    };
+    let channel = lookup()?
+        .channel_id
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .filter(|n| *n != 0);
+    let _lifecycle = match channel {
+        Some(id) => Some(crate::ticket_queue::lifecycle(id).await),
+        None => None,
+    };
+    // Reload after waiting so a concurrent close cannot be overwritten by stale fields.
+    let mut t = lookup()?;
     let now = billing::now_unix();
     if let Some(st_s) = b.status {
         let status = airforce_modbot_core::TicketStatus::parse(&st_s).ok_or_else(|| {
@@ -3524,7 +3554,7 @@ async fn patch_support_ticket(
         }
     }
     t.updated_unix = now;
-    st.store
+    store
         .update_support_ticket(&t)
         .map_err(|e| deny(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
     Ok(Json(json!({

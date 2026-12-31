@@ -97,7 +97,9 @@
       </nav>
 
       {#if tab === "settings"}
-        <SettingsPane guildId={id} serverName={server.name} canWrite={server.writable} />
+        {#key id}
+          <SettingsPane guildId={id} serverName={server.name} canWrite={server.writable} />
+        {/key}
       {:else if tab === "setup"}
         <SetupPane guildId={id} />
       {:else if tab === "health"}

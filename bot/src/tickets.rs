@@ -247,11 +247,6 @@ pub async fn close_ticket(
     cfg: &TicketsConfig,
 ) {
     let opener = store.ticket_opener(guild, channel.get());
-    let closed_unix = chrono::Utc::now().timestamp();
-    if let Err(e) = store.close_support_ticket_by_channel(guild, channel.get(), closed_unix) {
-        eprintln!("⚠️ tickets record close failed: {e}");
-    }
-    let _ = store.forget_ticket(guild, channel.get());
     crate::ticket_queue::on_closed(store, guild, channel).await;
 
     if let Ok(log_id) = cfg.log_channel_id.trim().parse::<u64>() {

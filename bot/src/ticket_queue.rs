@@ -40,13 +40,13 @@ const MAX_PENDING: usize = 50;
 struct PendingReply {
     message_id: u64,
     author: UserId,
-    /// Author roles from the gateway event, when present.
-    roles: Option<Vec<String>>,
+    participant: Participant,
 }
 
 /// Per-channel serialization state.
 #[derive(Debug, Default)]
 struct Slot {
+    lifecycle: std::sync::Arc<tokio::sync::Mutex<()>>,
     busy: bool,
     pending: Vec<PendingReply>,
     /// Newest message id already reflected in the status; older events are stale.
@@ -89,6 +89,13 @@ fn with_slots<R>(f: impl FnOnce(&mut HashMap<u64, Slot>) -> R) -> R {
     f(&mut slots)
 }
 
+/// Serialize the dashboard's write with Discord placement and queue persistence.
+/// The synchronous slots mutex is never held while waiting for Discord.
+pub(crate) async fn lifecycle(channel: u64) -> tokio::sync::OwnedMutexGuard<()> {
+    let mutex = with_slots(|slots| slots.entry(channel).or_default().lifecycle.clone());
+    mutex.lock_owned().await
+}
+
 /// Exclusive access to one ticket channel.
 struct ChannelGuard {
     channel: u64,
@@ -120,6 +127,10 @@ impl ChannelGuard {
     /// Queue `reply`; returns the guard when this caller must route the queue,
     /// `None` when the current holder will pick the reply up.
     fn enqueue(channel: u64, reply: PendingReply) -> Option<Self> {
+        // Observers cannot advance the watermark or evict legitimate replies.
+        if reply.participant == Participant::Other {
+            return None;
+        }
         let acquired = with_slots(|slots| slots.entry(channel).or_default().enqueue(reply));
         Self::held(channel, acquired)
     }
@@ -367,7 +378,19 @@ pub fn on_opened(
 
 /// Drop queue state when a ticket closes.
 pub async fn on_closed(store: &RedbStore, guild: &str, channel: ChannelId) {
-    let _guard = lock_channel(channel.get()).await;
+    // A close must not time out and clear the state under a running move.
+    let _guard = loop {
+        if let Some(guard) = ChannelGuard::try_acquire(channel.get()) {
+            break guard;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    let _lifecycle = lifecycle(channel.get()).await;
+    let closed_unix = chrono::Utc::now().timestamp();
+    if let Err(e) = store.close_support_ticket_by_channel(guild, channel.get(), closed_unix) {
+        eprintln!("⚠️ tickets record close failed: {e}");
+    }
+    let _ = store.forget_ticket(guild, channel.get());
     let ch = channel.get().to_string();
     if TicketQueueState::load(store, guild, &ch).is_some() {
         if let Err(e) = TicketQueueState::clear(store, guild, &ch) {
@@ -476,6 +499,7 @@ async fn run_command(
     let guild = guild_id.get().to_string();
     let channel = message.channel_id;
     let author = message.author.id;
+    let _lifecycle = lifecycle(channel.get()).await;
     let cfg = TicketsConfig::load_for_guild(store, &guild);
     if !q::queue_active(&cfg) {
         return;
@@ -608,7 +632,7 @@ async fn run_command(
 /// filters, so removed messages never count). If the channel is busy the reply
 /// is queued and routed by the current holder; it is never dropped on a wait.
 pub async fn on_reply(ctx: &Context, store: &RedbStore, message: &Message) {
-    let Some((guild_id, cfg, _)) = ticket_context(store, message) else {
+    let Some((guild_id, cfg, opener_id)) = ticket_context(store, message) else {
         return;
     };
     let channel = message.channel_id;
@@ -617,13 +641,25 @@ pub async fn on_reply(ctx: &Context, store: &RedbStore, message: &Message) {
     {
         return;
     }
+    let guild = guild_id.get().to_string();
+    let author = message.author.id;
+    let participant = if author.to_string() == opener_id {
+        Participant::Opener
+    } else {
+        let Some(state) = TicketQueueState::load(store, &guild, &channel.get().to_string())
+            .filter(|s| s.opener_id == opener_id)
+        else {
+            return;
+        };
+        let roles = member_roles(ctx, guild_id, author, Some(message)).await;
+        let staff = q::is_staff(&cfg, &state.tier_role_id, &roles, false)
+            || is_server_owner(ctx, guild_id, author).await;
+        q::classify_participant(&author.to_string(), &opener_id, staff)
+    };
     let reply = PendingReply {
         message_id: message.id.get(),
-        author: message.author.id,
-        roles: message
-            .member
-            .as_ref()
-            .map(|m| m.roles.iter().map(|r| r.get().to_string()).collect()),
+        author,
+        participant,
     };
     let Some(guard) = ChannelGuard::enqueue(channel.get(), reply) else {
         return;
@@ -653,6 +689,7 @@ async fn route_batch(
     channel: ChannelId,
     batch: &[PendingReply],
 ) {
+    let _lifecycle = lifecycle(channel.get()).await;
     let guild = guild_id.get().to_string();
     let ch = channel.get().to_string();
     let cfg = TicketsConfig::load_for_guild(store, &guild);
@@ -671,26 +708,8 @@ async fn route_batch(
     else {
         return;
     };
-    let mut participants = Vec::with_capacity(batch.len());
-    let mut actor = None;
-    for reply in batch {
-        let author_s = reply.author.get().to_string();
-        let participant = if author_s == opener_id {
-            Participant::Opener
-        } else {
-            let roles = match &reply.roles {
-                Some(r) => r.clone(),
-                None => member_roles(ctx, guild_id, reply.author, None).await,
-            };
-            let staff = q::is_staff(&cfg, &state.tier_role_id, &roles, false)
-                || is_server_owner(ctx, guild_id, reply.author).await;
-            q::classify_participant(&author_s, &opener_id, staff)
-        };
-        if participant != Participant::Other {
-            actor = Some(reply.author);
-        }
-        participants.push(participant);
-    }
+    let participants = batch.iter().map(|r| r.participant);
+    let actor = batch.last().map(|r| r.author);
     let folded = q::fold_messages(Some(state.status), closed, participants);
     let Transition::Set(status) = folded else {
         return;
@@ -720,7 +739,7 @@ mod tests {
         PendingReply {
             message_id: id,
             author: UserId::new(author),
-            roles: None,
+            participant: Participant::Staff,
         }
     }
 
@@ -769,6 +788,41 @@ mod tests {
         drop(guard);
         assert!(ChannelGuard::try_acquire(ch).is_some());
         forget_channel(ch);
+    }
+
+    #[test]
+    fn observers_never_evict_replies_or_advance_the_watermark() {
+        let ch = 9_000_004;
+        let mut holder = ChannelGuard::try_acquire(ch).unwrap();
+        assert!(ChannelGuard::enqueue(ch, reply(10, 2)).is_none());
+        for id in 100..200 {
+            let mut ignored = reply(id, 3);
+            ignored.participant = Participant::Other;
+            assert!(ChannelGuard::enqueue(ch, ignored).is_none());
+        }
+        assert_eq!(holder.next_batch().as_deref().map(ids), Some(vec![10]));
+        assert!(ChannelGuard::enqueue(ch, reply(11, 2)).is_none());
+        assert_eq!(holder.next_batch().as_deref().map(ids), Some(vec![11]));
+        assert!(holder.next_batch().is_none());
+        forget_channel(ch);
+    }
+
+    #[tokio::test]
+    async fn discord_close_waits_for_real_holder_and_clears_afterwards() {
+        let db = TempDb::new("serialize");
+        let ch = 9_000_005;
+        db.store.remember_ticket("1", ch, 42).unwrap();
+        let holder = ChannelGuard::try_acquire(ch).unwrap();
+        let close = on_closed(&db.store, "1", ChannelId::new(ch));
+        tokio::pin!(close);
+        assert!(tokio::time::timeout(Duration::from_millis(10), &mut close)
+            .await
+            .is_err());
+        assert_eq!(db.store.ticket_opener("1", ch), Some(42));
+        drop(holder);
+        close.await;
+        assert_eq!(db.store.ticket_opener("1", ch), None);
+        assert!(!with_slots(|slots| slots.contains_key(&ch)));
     }
 
     #[test]
@@ -822,8 +876,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn ticket_closed_in_dashboard_is_not_routed() {
+    #[tokio::test]
+    async fn ticket_closed_in_dashboard_is_not_routed() {
         use QueueStatus::*;
         let db = TempDb::new("closed");
         let s = &db.store;
@@ -845,11 +899,15 @@ mod tests {
         .unwrap();
         assert!(!workflow_closed(s, guild, channel));
 
-        // Same write as the dashboard PATCH: the record is closed while the
-        // live channel mapping stays in place.
-        let mut t = s.get_support_ticket(guild, rec.id).unwrap();
-        t.status = TicketStatus::Closed;
-        s.update_support_ticket(&t).unwrap();
+        let moving = lifecycle(channel).await;
+        let close = crate::dashboard::test_close_ticket(s, guild, rec.id);
+        tokio::pin!(close);
+        assert!(tokio::time::timeout(Duration::from_millis(10), &mut close)
+            .await
+            .is_err());
+        assert!(!workflow_closed(s, guild, channel));
+        drop(moving);
+        close.await;
         assert_eq!(s.ticket_opener(guild, channel), Some(opener));
 
         let closed = workflow_closed(s, guild, channel);

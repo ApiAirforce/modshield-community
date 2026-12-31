@@ -129,10 +129,15 @@ try {
   await owner.waitFor();
   assert.equal(await owner.locator("option").count(),4);
   await owner.selectOption("103");
+  const prefixes = page.locator("textarea#queue_internal_prefixes");
+  assert.equal(await prefixes.inputValue(), "//");
+  await prefixes.fill("//\n  ##  \n");
   await page.getByRole("button",{name:"Save Tickets"}).click();
   await page.getByText("Saved",{exact:true}).first().waitFor();
   assert.equal(saved.queue.owner_category_id, "103");
   assert.deepEqual(saved.queue.staff_role_ids, ["12"]);
+  assert.deepEqual(saved.queue.internal_prefixes, ["//", "##"]);
+  await page.waitForFunction(() => document.getElementById("queue_internal_prefixes")?.value === "//\n##");
   await shot("queue");
   await page.setViewportSize({width:390,height:844});
   await width("ticket queue");
