@@ -50,3 +50,6 @@ base64 = { version = "0.22", default-features = false, features = ["std"] }
 # Off unless SMTP is configured (see `build_mailer`), so this never sends or
 # connects by default. Blocking SMTP transport over rustls (shares the TLS stack).
 lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "rustls-tls", "hostname"] }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }

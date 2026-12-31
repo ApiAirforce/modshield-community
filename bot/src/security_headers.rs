@@ -81,7 +81,7 @@ pub async fn security_headers_layer(req: Request, next: Next) -> Response {
 mod tests {
     use super::*;
 
-    fn get<'a>(h: &'a HeaderMap, name: header::HeaderName) -> Option<&'a str> {
+    fn get(h: &HeaderMap, name: header::HeaderName) -> Option<&str> {
         h.get(name).and_then(|v| v.to_str().ok())
     }
 

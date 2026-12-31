@@ -828,9 +828,7 @@ pub async fn serve(
         app.with_state(state.clone())
     };
     // Centralized browser security headers (fill-if-absent; see module docs).
-    let app = app.layer(axum::middleware::from_fn(
-        crate::security_headers::security_headers_layer,
-    ));
+    let app = protect_dashboard(app);
 
     let bind = &config.dashboard.bind;
     match tokio::net::TcpListener::bind(bind).await {
@@ -8615,9 +8613,47 @@ fn urlencode(s: &str) -> String {
     out
 }
 
+fn protect_dashboard(app: Router) -> Router {
+    app.layer(axum::middleware::from_fn(
+        crate::security_headers::security_headers_layer,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn dashboard_policy_covers_ui_api_and_missing_routes() {
+        use axum::http::{header, Request, StatusCode};
+        use tower::ServiceExt;
+
+        let app = protect_dashboard(
+            Router::new()
+                .route("/legacy", get(legacy_index))
+                .route("/api/me", get(|| async { StatusCode::UNAUTHORIZED })),
+        );
+        for (path, status) in [
+            ("/legacy", StatusCode::OK),
+            ("/api/me", StatusCode::UNAUTHORIZED),
+            ("/api/missing", StatusCode::NOT_FOUND),
+        ] {
+            let req = Request::get(path).body(axum::body::Body::empty()).unwrap();
+            let res = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(res.status(), status);
+            let h = res.headers();
+            assert_eq!(h[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+            assert_eq!(
+                h[header::REFERRER_POLICY],
+                crate::security_headers::REFERRER_POLICY
+            );
+            if path.starts_with("/api/") {
+                assert_eq!(h[header::CACHE_CONTROL], "no-store");
+            } else {
+                assert_eq!(h[header::X_FRAME_OPTIONS], "SAMEORIGIN");
+            }
+        }
+    }
 
     #[test]
     fn cookie_parsing() {
