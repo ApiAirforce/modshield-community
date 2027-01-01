@@ -91,7 +91,9 @@ async function respond(route) {
           ...ordinaryAlert, scope, id:"notice-" + i, created_unix:1333 - i,
           read:true, can_acknowledge:false, can_retry_check:false,
         }));
-    return send({alerts:scoped ? rows : [], scopes:["guild:100",scope],
+    // All servers already has a full page of ordinary notices. The hidden
+    // warning becomes retryable only after a scoped access check.
+    return send({alerts:second && !scoped ? [] : rows, scopes:["guild:100",scope],
       verification_pending:pending, has_more:scoped && !second,
       next_cursor: scoped && !second ? "1234:notice-99" : null, can_mark_all:false});
   }
@@ -315,6 +317,8 @@ try {
   await page.getByRole("button",{name:"Refresh",exact:true}).click();
   const serverFilter = page.getByRole("combobox",{name:"Server",exact:true});
   await serverFilter.waitFor();
+  assert.equal(await page.getByText("Notice",{exact:true}).count(),100);
+  assert.equal(await page.getByText("Check ticket placement",{exact:true}).count(),0);
   assert.equal(await page.getByText(/Select a server to check it separately/).count(),0);
   await serverFilter.selectOption("999123");
   const pendingAccess = page.getByText("Discord access could not be verified. Refresh to try again.",{exact:true});

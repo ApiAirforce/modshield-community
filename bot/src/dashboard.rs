@@ -179,6 +179,7 @@ fn effective_slide_remaining(st: &AppState, account_id: &str) -> i64 {
 struct AppState {
     #[cfg(test)]
     alert_origin: Option<String>,
+    alert_budget: Arc<AlertBudget>,
     store: Arc<RedbStore>,
     config: Arc<BotConfig>,
     /// Discord bot token — Discord API calls (guild list on OAuth login).
@@ -549,6 +550,7 @@ pub async fn serve(
     let state = AppState {
         #[cfg(test)]
         alert_origin: None,
+        alert_budget: Arc::new(AlertBudget::default()),
         store,
         config: config.clone(),
         bot_token,
@@ -2937,11 +2939,17 @@ async fn list_alerts(
         .map(|a| a.scope.clone())
         .collect();
     let all = pending_ticket_scopes(&alerts);
-    let order = unread
-        .iter()
-        .chain(all.difference(&unread))
-        .cloned()
-        .collect();
+    let order = if requested.is_some() {
+        // Always check an eligible selected server, including empty inboxes.
+        // Neither the lookup nor its retry banner should reveal hidden rows.
+        candidates.clone()
+    } else {
+        unread
+            .iter()
+            .chain(all.difference(&unread))
+            .cloned()
+            .collect()
+    };
     let verified = verify_alert_servers(&st, &s, order).await;
     let current = require_session(&st, &headers)?;
     if current.account_id != s.account_id {
@@ -2953,13 +2961,19 @@ async fn list_alerts(
         && alerts
             .iter()
             .any(|a| !a.read && can_ack_alert(&st, &current, a, &verified));
-    // Only independently visible alerts may reveal pending access checks.
-    let verification_pending = alerts.iter().any(|a| {
-        a.kind == "ticket_category_unconfirmed"
-            && a.scope
+    let verification_pending = if let Some(selected) = requested.as_ref() {
+        scopes.contains(selected)
+            && selected
                 .strip_prefix("guild:")
                 .is_some_and(|id| verified.pending.contains(id))
-    });
+    } else {
+        alerts.iter().any(|a| {
+            a.kind == "ticket_category_unconfirmed"
+                && a.scope
+                    .strip_prefix("guild:")
+                    .is_some_and(|id| verified.pending.contains(id))
+        })
+    };
     let mut page: Vec<_> = alerts
         .into_iter()
         .filter(|a| {
@@ -3101,6 +3115,65 @@ fn team_can_ack(st: &AppState, session: &Session, guild: &str) -> bool {
     access_decision(false, claim, Access::Moderate)
 }
 
+// One budget per dashboard, shared by every router clone, user session and
+// alert endpoint. Charge each HTTP attempt, including member lookups, before
+// dispatch. Never wait for capacity or cache a positive authorization.
+struct AlertBudget {
+    active: tokio::sync::Semaphore,
+    recent: std::sync::Mutex<std::collections::VecDeque<(std::time::Instant, String)>>,
+    total: usize,
+    per_account: usize,
+}
+
+impl Default for AlertBudget {
+    fn default() -> Self {
+        Self::new(16, 8)
+    }
+}
+
+impl AlertBudget {
+    fn new(total: usize, per_account: usize) -> Self {
+        Self {
+            active: tokio::sync::Semaphore::new(8),
+            recent: Default::default(),
+            total,
+            per_account,
+        }
+    }
+
+    fn reserve(&self, account: &str) -> Option<tokio::sync::SemaphorePermit<'_>> {
+        let permit = self.active.try_acquire().ok()?;
+        let mut recent = self.recent.lock().ok()?;
+        let now = std::time::Instant::now();
+        while recent
+            .front()
+            .is_some_and(|(t, _)| now.duration_since(*t) >= std::time::Duration::from_secs(1))
+        {
+            recent.pop_front();
+        }
+        if recent.len() >= self.total
+            || recent.iter().filter(|(_, id)| id == account).count() >= self.per_account
+        {
+            return None;
+        }
+        recent.push_back((now, account.to_owned()));
+        Some(permit)
+    }
+}
+
+async fn discord_alert_read(
+    st: &AppState,
+    session: &Session,
+    url: &str,
+    auth: &str,
+) -> Result<Value, DiscordReadError> {
+    let _permit = st
+        .alert_budget
+        .reserve(&session.account_id)
+        .ok_or(DiscordReadError::Unavailable)?;
+    discord_get_url(&st.http, url, auth).await
+}
+
 #[derive(Default)]
 struct AlertAuthority {
     granted: HashMap<String, String>,
@@ -3165,7 +3238,7 @@ async fn verify_alert_servers(
         async move {
             let lookup = async {
                 let path = format!("{origin}/guilds/{guild}");
-                let server = match discord_get_url(&st.http, &path, auth).await {
+                let server = match discord_alert_read(st, session, &path, auth).await {
                     Ok(value) => value,
                     Err(DiscordReadError::Missing) => return Ok(None),
                     Err(DiscordReadError::Unavailable) => return Err(()),
@@ -3185,17 +3258,21 @@ async fn verify_alert_servers(
                 }
                 let mut unavailable = false;
                 for user in users {
-                    let member =
-                        match discord_get_url(&st.http, &format!("{path}/members/{user}"), auth)
-                            .await
-                        {
-                            Ok(value) => value,
-                            Err(DiscordReadError::Missing) => continue,
-                            Err(DiscordReadError::Unavailable) => {
-                                unavailable = true;
-                                continue;
-                            }
-                        };
+                    let member = match discord_alert_read(
+                        st,
+                        session,
+                        &format!("{path}/members/{user}"),
+                        auth,
+                    )
+                    .await
+                    {
+                        Ok(value) => value,
+                        Err(DiscordReadError::Missing) => continue,
+                        Err(DiscordReadError::Unavailable) => {
+                            unavailable = true;
+                            continue;
+                        }
+                    };
                     if member["user"]["id"].as_str() != Some(*user)
                         || !member["roles"]
                             .as_array()
@@ -3934,7 +4011,9 @@ async fn apply_ticket_patch(
         .map_err(|e| deny(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
     if t.status == airforce_modbot_core::TicketStatus::Closed {
         if let Some(ch) = channel {
-            crate::ticket_queue::dashboard_closed(ch);
+            if store.ticket_edits(ch).is_ok_and(|edits| edits.is_empty()) {
+                crate::ticket_queue::dashboard_closed(ch);
+            }
         }
     }
     Ok(Json(json!({
@@ -9063,6 +9142,7 @@ mod tests {
         let state = AppState {
             #[cfg(test)]
             alert_origin: None,
+            alert_budget: Arc::new(AlertBudget::default()),
             store: Arc::new(RedbStore::open(db_path.to_str().unwrap()).unwrap()),
             config: Arc::new(BotConfig::default()),
             bot_token: String::new(),
@@ -9316,6 +9396,25 @@ mod tests {
         }
     }
 
+    #[test]
+    fn alert_http_budget_is_shared_bounded_and_expires() {
+        let budget = Arc::new(AlertBudget::default());
+        let other = Arc::clone(&budget);
+        let all: Vec<_> = (0..8).map(|_| budget.reserve("a").unwrap()).collect();
+        assert!(other.reserve("b").is_none(), "shared in-flight cap");
+        drop(all);
+        assert!(other.reserve("a").is_none(), "per-account cap");
+        for _ in 0..8 {
+            assert!(other.reserve("b").is_some());
+        }
+        assert!(budget.reserve("c").is_none(), "global rolling cap");
+        for (start, _) in budget.recent.lock().unwrap().iter_mut() {
+            *start -= std::time::Duration::from_secs(2);
+        }
+        assert!(other.reserve("a").is_some());
+        assert_eq!(budget.recent.lock().unwrap().len(), 1);
+    }
+
     #[tokio::test]
     async fn only_moderators_can_acknowledge_shared_ticket_alerts() {
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -9370,6 +9469,36 @@ mod tests {
             impersonation_via: None,
             guilds_refreshed_unix: 0,
         };
+        // A selected server with no alerts must still be checked. A temporary
+        // failure gives the same retry UI with or without a hidden ticket.
+        put_session(&st, "empty-alerts", s.clone());
+        let mut empty_headers = HeaderMap::new();
+        empty_headers.insert(header::COOKIE, "session=empty-alerts".parse().unwrap());
+        http_status.store(503, Ordering::SeqCst);
+        let selected = HashMap::from([("guild".to_owned(), "999123".to_owned())]);
+        let empty = list_alerts(
+            State(st.clone()),
+            empty_headers.clone(),
+            Query(selected.clone()),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(empty["verification_pending"], true);
+        assert_eq!(empty["alerts"], json!([]));
+        let ineligible = list_alerts(
+            State(st.clone()),
+            empty_headers,
+            Query(HashMap::from([("guild".into(), "123456".into())])),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(ineligible["verification_pending"], false);
+        http_status.store(200, Ordering::SeqCst);
+        // This fixture replays many polling intervals without wall-clock delay.
+        // Production caps are exercised separately and on live handlers below.
+        st.alert_budget = Arc::new(AlertBudget::new(192, 96));
         st.store
             .create_team("ops", "Operators", "owner", 1)
             .unwrap();
@@ -9526,6 +9655,66 @@ mod tests {
         st.store.push_alert(&alert).unwrap();
         let mut headers_for_test = HeaderMap::new();
         headers_for_test.insert(header::COOKIE, "session=revoked".parse().unwrap());
+        let mut limited = st.clone();
+        limited.alert_budget = Arc::new(AlertBudget::default());
+        for _ in 0..8 {
+            assert!(limited.alert_budget.reserve("a").is_some());
+        }
+        let denied = list_alerts(
+            State(limited.clone()),
+            headers_for_test.clone(),
+            Query(selected.clone()),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(denied["verification_pending"], true);
+        assert!(!denied["alerts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["id"] == "shared"));
+        assert_eq!(
+            alerts_unread_count(State(limited.clone()), headers_for_test.clone())
+                .await
+                .unwrap()
+                .0["unread"],
+            0
+        );
+        assert_eq!(
+            alert_mark_read(
+                State(limited.clone()),
+                headers_for_test.clone(),
+                Path("shared".into())
+            )
+            .await
+            .unwrap_err()
+            .0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            alerts_read_all(State(limited), headers_for_test.clone())
+                .await
+                .unwrap()
+                .0["marked"],
+            0
+        );
+        assert!(!st.store.get_alert("shared").unwrap().read);
+        http_status.store(503, Ordering::SeqCst);
+        let hidden = list_alerts(State(st.clone()), headers_for_test.clone(), Query(selected))
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(
+            hidden["verification_pending"],
+            empty["verification_pending"]
+        );
+        assert!(!hidden["alerts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["id"] == "shared"));
+        http_status.store(200, Ordering::SeqCst);
         let revoked = || {
             list_alerts(
                 State(st.clone()),

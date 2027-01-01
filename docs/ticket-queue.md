@@ -77,7 +77,7 @@ remove is not handled.
   Check the channel again after outstanding edits have settled. A manual
   move can look identical to a delayed bot edit. A repair can correct the
   current category, but edits without a confirmed response and incidents
-  from before tracking began stay flagged until the ticket closes.
+  from before tracking began stay flagged while the Discord channel can still be routed. Closing and reopening a dashboard record does not cancel a pending edit.
   Marking an alert as read only acknowledges the notification.
 - Ticket warnings require a current team role or a live Discord management
   check. Team viewers can read them. If a check times out, select the

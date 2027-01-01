@@ -443,6 +443,8 @@ pub struct RedbStore {
     db: Database,
     #[cfg(test)]
     pub(crate) fail_next_commit: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    pub(crate) fail_next_journal_commit: std::sync::atomic::AtomicBool,
 }
 
 impl RedbStore {
@@ -471,6 +473,8 @@ impl RedbStore {
             db,
             #[cfg(test)]
             fail_next_commit: Default::default(),
+            #[cfg(test)]
+            fail_next_journal_commit: Default::default(),
         })
     }
 
@@ -1466,10 +1470,14 @@ impl RedbStore {
             if ticket.status == TicketStatus::Closed {
                 if let Ok(ch) = ticket.channel_id.trim().parse::<u64>() {
                     let mut cfg = w.open_table(CONFIG).map_err(|e| e.to_string())?;
-                    cfg.remove(Self::moving_key(ch).as_str())
-                        .map_err(|e| e.to_string())?;
-                    cfg.remove(Self::incident_key(ch).as_str())
-                        .map_err(|e| e.to_string())?;
+                    // Dashboard closure is reversible. Only the permanent Discord
+                    // teardown can discard a live or unattributed edit.
+                    if Self::ticket_edits_in(&cfg, ch)?.is_empty() {
+                        cfg.remove(Self::moving_key(ch).as_str())
+                            .map_err(|e| e.to_string())?;
+                        cfg.remove(Self::incident_key(ch).as_str())
+                            .map_err(|e| e.to_string())?;
+                    }
                 }
             }
         }
@@ -3452,6 +3460,13 @@ impl RedbStore {
                     .map_err(|e| e.to_string())?;
             }
         }
+        #[cfg(test)]
+        if self
+            .fail_next_journal_commit
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err("injected journal commit failure".into());
+        }
         w.commit().map_err(|e| e.to_string())
     }
 
@@ -3514,6 +3529,7 @@ impl RedbStore {
         &self,
         channel: u64,
         state: Option<&TicketQueueState>,
+        after_ack: Option<&TicketEdits>,
     ) -> Result<bool, String> {
         let cleared;
         let w = self.db.begin_write().map_err(|e| e.to_string())?;
@@ -3526,6 +3542,14 @@ impl RedbStore {
                 let key = TicketQueueState::key(&state.guild_id, &state.channel_id);
                 let json = serde_json::to_string(state).map_err(|e| e.to_string())?;
                 cfg.insert(key.as_str(), json.as_str())
+                    .map_err(|e| e.to_string())?;
+            }
+            // The caller holds the channel lock. Only a matching PATCH receipt
+            // supplies the pre-dispatch journal. Never retire an attempt based
+            // on a read-back. Both records become durable in this commit.
+            if let Some(remaining) = after_ack {
+                let value = serde_json::to_string(remaining).map_err(|e| e.to_string())?;
+                cfg.insert(Self::moving_key(channel).as_str(), value.as_str())
                     .map_err(|e| e.to_string())?;
             }
             cleared = state.is_none() || Self::ticket_edits_in(&cfg, channel)?.is_empty();
