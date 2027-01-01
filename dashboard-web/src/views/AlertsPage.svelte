@@ -9,6 +9,7 @@
     body?: string;
     href?: string;
     read?: boolean;
+    can_acknowledge?: boolean;
   };
 
   function fmtWhen(u: number): string {
@@ -88,7 +89,11 @@
     await load();
   }
 
-  const unread = $derived(alerts.filter((a) => !a.read).length);
+  function canMark(a: Alert): boolean {
+    return !a.read && (a.can_acknowledge ?? a.kind !== "ticket_category_unconfirmed");
+  }
+
+  const hasActionable = $derived(alerts.some(canMark));
 </script>
 
 <div class="space-y-4">
@@ -113,7 +118,7 @@
         type="button"
         size="sm"
         variant="secondary"
-        disabled={loading || !unread}
+        disabled={loading || !hasActionable}
         onclick={() => void acknowledge()}
       >
         <CheckCheck class="h-3.5 w-3.5" />
@@ -180,7 +185,7 @@
                   Open
                 </a>
               {/if}
-              {#if !a.read}
+              {#if canMark(a)}
                 <Button
                   type="button"
                   size="sm"

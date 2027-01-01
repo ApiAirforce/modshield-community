@@ -2906,6 +2906,21 @@ async fn list_alerts(
         .clamp(1, 200);
     let scopes = alert_scopes_for_session(&st, &s);
     let alerts = st.store.list_alerts_for_scopes(&scopes, limit);
+    let pending = alerts
+        .iter()
+        .filter(|a| !a.read && a.kind == "ticket_category_unconfirmed")
+        .map(|a| a.scope.clone())
+        .collect();
+    let verified = live_alert_managers(&st, &s, pending).await;
+    let alerts: Vec<_> = alerts
+        .into_iter()
+        .map(|alert| {
+            let allowed = !alert.read && can_ack_alert(&st, &s, &alert, &verified);
+            let mut item = json!(alert);
+            item["can_acknowledge"] = json!(allowed);
+            item
+        })
+        .collect();
     Ok(Json(json!({ "alerts": alerts, "scopes": scopes })))
 }
 
@@ -2916,20 +2931,122 @@ async fn alerts_unread_count(State(st): State<AppState>, headers: HeaderMap) -> 
     Ok(Json(json!({ "unread": n })))
 }
 
-// Reading alerts is allowed for viewers. Acknowledging a ticket warning
-// changes one shared flag for all staff and needs live moderation rights.
-fn can_ack_alert(st: &AppState, session: &Session, alert: &Alert) -> bool {
+// A Discord OAuth guild list is only a way to narrow the lookup. A ticket
+// acknowledgement changes a shared flag. Check current membership and roles
+// using the bot on every request, independently of dashboard team rights.
+fn discord_can_manage(guild: &str, user: &str, server: &Value, member: &Value) -> bool {
+    if server["id"].as_str() != Some(guild)
+        || member["user"]["id"].as_str() != Some(user)
+        || member["pending"].as_bool() == Some(true)
+    {
+        return false;
+    }
+    if server["owner_id"].as_str() == Some(user) {
+        return true;
+    }
+    let (Some(roles), Some(assigned)) = (server["roles"].as_array(), member["roles"].as_array())
+    else {
+        return false;
+    };
+    roles.iter().any(|role| {
+        let Some(id) = role["id"].as_str() else {
+            return false;
+        };
+        let applies = id == guild || assigned.iter().any(|r| r.as_str() == Some(id));
+        let mask = MANAGE_GUILD | serenity::all::Permissions::ADMINISTRATOR.bits();
+        applies
+            && role["permissions"]
+                .as_str()
+                .and_then(|p| p.parse::<u64>().ok())
+                .is_some_and(|p| p & mask != 0)
+    })
+}
+
+fn team_can_ack(st: &AppState, session: &Session, guild: &str) -> bool {
+    let claim = st
+        .store
+        .team_for_guild(guild)
+        .map(|c| st.store.member_role(&c.team_id, &session.account_id));
+    access_decision(false, claim, Access::Moderate)
+}
+
+// Map a guild to its verified Discord identity, scoped to this request only.
+// Never hold a storage lock across a Discord call. Outages and timeouts must
+// leave unverified alerts unread without blocking ordinary notifications.
+async fn live_alert_managers(
+    st: &AppState,
+    session: &Session,
+    scopes: std::collections::BTreeSet<String>,
+) -> HashMap<String, String> {
+    let mut verified = HashMap::new();
+    if scopes.is_empty() || st.bot_token.is_empty() {
+        return verified;
+    }
+    let Some(account) = st.store.get_account(&session.account_id) else {
+        return verified;
+    };
+    let users: Vec<_> = account
+        .identities
+        .iter()
+        .filter(|i| {
+            i.provider == "discord" && i.provider_user_id.parse::<u64>().is_ok_and(|id| id > 0)
+        })
+        .map(|i| i.provider_user_id.as_str())
+        .collect();
+    if users.is_empty() {
+        return verified;
+    }
+    let auth = format!("Bot {}", st.bot_token);
+    let lookup = async {
+        for scope in scopes {
+            let Some(guild) = scope.strip_prefix("guild:") else {
+                continue;
+            };
+            if !session.manages(guild)
+                || team_can_ack(st, session, guild)
+                || !guild.parse::<u64>().is_ok_and(|id| id > 0)
+            {
+                continue;
+            }
+            let path = format!("/guilds/{guild}");
+            let Some(server) = discord_get(&st.http, &path, &auth).await else {
+                continue;
+            };
+            for user in &users {
+                let Some(member) =
+                    discord_get(&st.http, &format!("{path}/members/{user}"), &auth).await
+                else {
+                    continue;
+                };
+                if discord_can_manage(guild, user, &server, &member) {
+                    verified.insert(guild.to_string(), user.to_string());
+                    break;
+                }
+            }
+        }
+    };
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), lookup).await;
+    verified
+}
+
+fn can_ack_alert(
+    st: &AppState,
+    session: &Session,
+    alert: &Alert,
+    verified: &HashMap<String, String>,
+) -> bool {
     if alert.kind != "ticket_category_unconfirmed" {
         return true;
     }
     let Some(guild) = alert.scope.strip_prefix("guild:") else {
         return false;
     };
-    let claim = st
-        .store
-        .team_for_guild(guild)
-        .map(|c| st.store.member_role(&c.team_id, &session.account_id));
-    access_decision(session.manages(guild), claim, Access::Moderate)
+    team_can_ack(st, session, guild)
+        || verified.get(guild).is_some_and(|uid| {
+            st.store
+                .get_account(&session.account_id)
+                .is_some_and(|a| !a.disabled && a.has_identity("discord", uid))
+        })
 }
 
 async fn alert_mark_read(
@@ -2943,7 +3060,16 @@ async fn alert_mark_read(
         .store
         .get_alert(&id)
         .ok_or_else(|| deny(StatusCode::NOT_FOUND, "alert not found"))?;
-    if !scopes.iter().any(|sc| sc == &alert.scope) || !can_ack_alert(&st, &s, &alert) {
+    if !scopes.contains(&alert.scope) {
+        return Err(deny(StatusCode::FORBIDDEN, "not your alert"));
+    }
+    let verified = if alert.kind == "ticket_category_unconfirmed" {
+        live_alert_managers(&st, &s, [alert.scope.clone()].into()).await
+    } else {
+        HashMap::new()
+    };
+    let current = require_session(&st, &headers)?;
+    if current.account_id != s.account_id || !can_ack_alert(&st, &current, &alert, &verified) {
         return Err(deny(StatusCode::FORBIDDEN, "not your alert"));
     }
     st.store
@@ -2955,9 +3081,15 @@ async fn alert_mark_read(
 async fn alerts_read_all(State(st): State<AppState>, headers: HeaderMap) -> ApiResult {
     let s = require_session(&st, &headers)?;
     let scopes = alert_scopes_for_session(&st, &s);
+    let verified = live_alert_managers(&st, &s, st.store.unread_ticket_scopes(&scopes)).await;
+    let current = require_session(&st, &headers)?;
+    if current.account_id != s.account_id {
+        return Err(deny(StatusCode::FORBIDDEN, "session changed"));
+    }
+    let scopes = alert_scopes_for_session(&st, &current);
     let n = st
         .store
-        .mark_scopes_read(&scopes, |a| can_ack_alert(&st, &s, a))
+        .mark_scopes_read(&scopes, |a| can_ack_alert(&st, &current, a, &verified))
         .map_err(|e| deny(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
     Ok(Json(json!({ "ok": true, "marked": n })))
 }
@@ -8889,6 +9021,40 @@ mod tests {
         assert_ne!(t, random_token());
     }
 
+    #[test]
+    fn ticket_ack_checks_current_discord_identity_and_roles() {
+        let server = json!({"id":"1","owner_id":"42","roles":[
+            {"id":"1","permissions":"0"}, {"id":"7","permissions":"32"},
+            {"id":"8","permissions":"8"}, {"id":"9","permissions":"invalid"}
+        ]});
+        let member = json!({"user":{"id":"73"},"roles":["7"]});
+        assert!(discord_can_manage("1", "73", &server, &member));
+        assert!(!discord_can_manage("1", "74", &server, &member));
+        assert!(!discord_can_manage("2", "73", &server, &member));
+        assert!(!discord_can_manage("1", "73", &server, &Value::Null));
+        assert!(discord_can_manage(
+            "1",
+            "42",
+            &server,
+            &json!({"user":{"id":"42"},"roles":[]})
+        ));
+        for (roles, allowed) in [
+            (json!([]), false),
+            (json!(["8"]), true),
+            (json!(["9"]), false),
+        ] {
+            assert_eq!(
+                discord_can_manage(
+                    "1",
+                    "73",
+                    &server,
+                    &json!({"user":{"id":"73"},"roles":roles})
+                ),
+                allowed
+            );
+        }
+    }
+
     #[tokio::test]
     async fn only_moderators_can_acknowledge_shared_ticket_alerts() {
         let (st, path) = test_dashboard_state();
@@ -8896,7 +9062,7 @@ mod tests {
             account_id: "a".into(),
             display_name: "u".into(),
             guilds: vec![GuildInfo {
-                id: "g1".into(),
+                id: "999123".into(),
                 name: "G1".into(),
                 icon: None,
             }],
@@ -8944,19 +9110,31 @@ mod tests {
         st.store.push_alert(&alert).unwrap();
         let scopes = alert_scopes_for_session(&st, &s);
         assert!(scopes.contains(&alert.scope));
-        let mark_all = || {
-            st.store
-                .mark_scopes_read(&scopes, |a| can_ack_alert(&st, &s, a))
-                .unwrap()
-        };
-        assert!(!can_ack_alert(&st, &s, &alert));
-        assert_eq!(mark_all(), 0);
+        // A session snapshot still claims Manage Server after it was revoked.
+        assert!(s.manages("999123"));
+        put_session(&st, "alert-check", s.clone());
+        let mut headers = HeaderMap::new();
+        headers.insert(header::COOKIE, "session=alert-check".parse().unwrap());
+        let list = || list_alerts(State(st.clone()), headers.clone(), Query(HashMap::new()));
+        let one = || alert_mark_read(State(st.clone()), headers.clone(), Path("shared".into()));
+        let all = || alerts_read_all(State(st.clone()), headers.clone());
+        assert_eq!(
+            list().await.unwrap().0["alerts"][0]["can_acknowledge"],
+            false
+        );
+        assert_eq!(one().await.unwrap_err().0, StatusCode::FORBIDDEN);
+        assert_eq!(all().await.unwrap().0["marked"], 0);
         assert!(!st.store.get_alert("shared").unwrap().read);
         st.store
             .set_member_role("ops", "a", TeamRole::Moderator)
             .unwrap();
-        assert!(can_ack_alert(&st, &s, &alert));
-        assert_eq!(mark_all(), 1);
+        assert_eq!(
+            list().await.unwrap().0["alerts"][0]["can_acknowledge"],
+            true
+        );
+        assert_eq!(one().await.unwrap().0["ok"], true);
+        st.store.mark_alert_read("shared", false).unwrap();
+        assert_eq!(all().await.unwrap().0["marked"], 1);
         assert!(st.store.get_alert("shared").unwrap().read);
         drop(st);
         let _ = std::fs::remove_file(path);

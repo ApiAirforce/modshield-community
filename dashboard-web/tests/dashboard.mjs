@@ -47,7 +47,7 @@ const assets = new Map();
 
 const protectedAlert = {
   id:"ticket", title:"Check ticket placement", scope:"guild:123",
-  kind:"ticket_category_unconfirmed", severity:"warn", created_unix:1, read:false,
+  kind:"ticket_category_unconfirmed", can_acknowledge:true, severity:"warn", created_unix:1, read:false,
 };
 const ordinaryAlert = {...protectedAlert, id:"notice", title:"Notice", kind:"notice"};
 async function respond(route) {
@@ -80,6 +80,7 @@ async function respond(route) {
   if (path === "/api/alerts/unread-count") return send({unread:2});
   if (path === "/api/alerts") return send({alerts:[protectedAlert, ordinaryAlert]});
   if (path === "/api/alerts/ticket/read" && request.method() === "POST") {
+    protectedAlert.can_acknowledge = false;
     return send({error:"You cannot acknowledge this alert"}, 403);
   }
   if (path === "/api/alerts/read-all" && request.method() === "POST") {
@@ -263,10 +264,18 @@ try {
   await pending.first().click();
   await page.getByText("You cannot acknowledge this alert",{exact:true}).waitFor();
   assert.equal(await pending.count(), 2);
-  await page.getByRole("button",{name:"Mark all read", exact:true}).click();
+  // A refresh after the server refused a stale permission removes only the
+  // protected control. The ordinary notification can still be marked read.
+  await page.getByRole("button",{name:"Refresh",exact:true}).click();
   await pending.nth(1).waitFor({state:"detached"});
   assert.equal(await pending.count(), 1);
-  assert.match(await pending.first().locator("xpath=ancestor::li[1]").innerText(), /Check ticket placement/);
+  assert.match(await pending.first().locator("xpath=ancestor::li[1]").innerText(), /Notice/);
+  const markAll = page.getByRole("button",{name:"Mark all read", exact:true});
+  await markAll.click();
+  await pending.first().waitFor({state:"detached"});
+  assert.equal(await pending.count(), 0);
+  assert.equal(await markAll.isDisabled(), true);
+  assert.match(await page.getByText("Check ticket placement",{exact:true}).locator("xpath=ancestor::li[1]").innerText(), /unread/i);
   await nav("Servers");
   await heading("Servers");
   await width("servers");

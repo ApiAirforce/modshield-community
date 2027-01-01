@@ -74,6 +74,14 @@ remove is not handled.
   channel, check **Alerts** in the dashboard. Use the channel ID in the
   alert to find the ticket in Discord, then run `!ticket status team`,
   `!ticket status user` or `!ticket status owner` to confirm its queue.
+  If Discord already shows the intended category, check it again after
+  outstanding edits have settled. A read alone does not clear an incident.
+  A confirmed move or closing the ticket clears the incident. Marking an
+  alert as read only acknowledges the notification.
+- The Alerts inbox and ticket links require the Svelte dashboard. Classic
+  has no Alerts inbox. For self-hosted installations, run `npm ci` and
+  `npm run build` inside `dashboard-web`, deploy `dashboard-web/dist` in
+  the bot's working directory, set `DASHBOARD_UI=next`, and restart the bot.
 - Moving a ticket only changes its category. Channel permissions are never
   changed or synced with the category.
 - Tickets opened before the queue was enabled are not moved automatically.

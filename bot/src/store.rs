@@ -3498,6 +3498,20 @@ impl RedbStore {
         self.push_alert(&a)
     }
 
+    /// No page limit: bulk acknowledgement also handles older alerts.
+    pub(crate) fn unread_ticket_scopes(
+        &self,
+        scopes: &[String],
+    ) -> std::collections::BTreeSet<String> {
+        self.all_values::<Alert>(ALERTS)
+            .into_iter()
+            .filter(|a| {
+                !a.read && a.kind == "ticket_category_unconfirmed" && scopes.contains(&a.scope)
+            })
+            .map(|a| a.scope)
+            .collect()
+    }
+
     pub fn mark_scopes_read(
         &self,
         scopes: &[String],
