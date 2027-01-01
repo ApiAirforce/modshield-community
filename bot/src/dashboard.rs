@@ -3313,11 +3313,23 @@ struct AlertAuthority {
     tickets: bool,
     start: usize,
     granted: HashMap<String, String>,
-    // Every server with a final answer, including a refusal.
-    checked: std::collections::HashSet<String>,
+    // The identities each finished check refused. After a grant, those after
+    // the granted one are in neither map.
+    refused: HashMap<String, Vec<String>>,
     // Only candidates whose check timed out or never completed. This is
     // display state for a scoped retry, never authorization for a write.
     pending: std::collections::HashSet<String>,
+}
+
+impl AlertAuthority {
+    // Identities can be linked or removed during a check. A grant is final
+    // while its identity is linked, a refusal once it covers all linked ones.
+    fn settles(&self, guild: &str, users: &[String]) -> bool {
+        let granted = self.granted.get(guild);
+        let refused = self.refused.get(guild);
+        granted.is_some_and(|uid| users.contains(uid))
+            || refused.is_some_and(|ids| users.iter().all(|user| ids.contains(user)))
+    }
 }
 
 // The linked Discord identities and the servers where only a live check can
@@ -3360,10 +3372,10 @@ fn plan_alert_checks(
     (users, servers)
 }
 
-// Roles, scopes and the session itself can change while Discord answers.
-// Continue with the refreshed session and all of its scopes. Plan again for
-// them: a server that needs a check only now, for example after losing a
-// moderator role, is as open as one whose check didn't finish.
+// Roles, scopes, linked identities and the session itself can change while
+// Discord answers. Continue with the refreshed session and all of its scopes.
+// Plan again for them: a server that needs a check only now, for example after
+// losing a moderator role, is as open as one whose check didn't finish.
 async fn verify_and_refresh(
     st: &AppState,
     headers: &HeaderMap,
@@ -3379,10 +3391,10 @@ async fn verify_and_refresh(
         return Err(deny(StatusCode::FORBIDDEN, "session changed"));
     }
     let scopes = alert_scopes_for_session(st, &current);
-    let (_, servers) = plan_alert_checks(st, &current, &select_scopes(&scopes, selected));
+    let (users, servers) = plan_alert_checks(st, &current, &select_scopes(&scopes, selected));
     verified.pending = servers
         .into_iter()
-        .filter(|guild| !verified.checked.contains(guild))
+        .filter(|guild| !verified.settles(guild, &users))
         .collect();
     Ok((current, scopes, verified))
 }
@@ -3468,7 +3480,7 @@ async fn verify_alert_servers(
                 let path = format!("{origin}/guilds/{guild}");
                 let server = match reads.get(&path, auth).await {
                     Ok(value) => value,
-                    Err(DiscordReadError::Missing) => return Ok(None),
+                    Err(DiscordReadError::Missing) => return Ok((None, users.clone())),
                     Err(DiscordReadError::Unavailable) => return Err(()),
                 };
                 if server["id"].as_str() != Some(guild.as_str())
@@ -3484,11 +3496,15 @@ async fn verify_alert_servers(
                 {
                     return Err(());
                 }
+                let mut refused = Vec::new();
                 let mut unavailable = false;
                 for user in users.iter().cycle().skip(first).take(users.len()) {
                     let member = match reads.get(&format!("{path}/members/{user}"), auth).await {
                         Ok(value) => value,
-                        Err(DiscordReadError::Missing) => continue,
+                        Err(DiscordReadError::Missing) => {
+                            refused.push(user.clone());
+                            continue;
+                        }
                         Err(DiscordReadError::Unavailable) => {
                             unavailable = true;
                             continue;
@@ -3503,13 +3519,14 @@ async fn verify_alert_servers(
                         continue;
                     }
                     if discord_can_manage(&guild, user, &server, &member) {
-                        return Ok(Some(user.to_string()));
+                        return Ok((Some(user.clone()), refused));
                     }
+                    refused.push(user.clone());
                 }
                 if unavailable {
                     Err(())
                 } else {
-                    Ok(None)
+                    Ok((None, refused))
                 }
             };
             // Pending entries stay retryable on deadline, network failure,
@@ -3522,7 +3539,7 @@ async fn verify_alert_servers(
                 if let Ok(mut map) = starts.lock() {
                     if let Some(current) = map.get_mut(&key) {
                         match &result {
-                            Some(Some(uid)) => {
+                            Some((Some(uid), _)) => {
                                 let index =
                                     users.iter().position(|u| *u == uid.as_str()).unwrap_or(0);
                                 *current = Arc::new(index);
@@ -3537,8 +3554,8 @@ async fn verify_alert_servers(
                     }
                 }
             }
-            let uid = result?;
-            Some((guild, uid))
+            let (uid, refused) = result?;
+            Some((guild, uid, refused))
         }
     });
     // Bound the *whole* request as well as each guild. Retain all completed
@@ -3546,9 +3563,9 @@ async fn verify_alert_servers(
     let mut results = lookups.buffer_unordered(4);
     let collect = async {
         while let Some(result) = results.next().await {
-            if let Some((guild, uid)) = result {
+            if let Some((guild, uid, refused)) = result {
                 verified.pending.remove(&guild);
-                verified.checked.insert(guild.clone());
+                verified.refused.insert(guild.clone(), refused);
                 if let Some(uid) = uid {
                     verified.granted.insert(guild, uid);
                 }
@@ -10001,9 +10018,9 @@ mod tests {
     }
 
     /// Answer `st`'s Discord checks locally and sign account "a" (Discord user
-    /// 73) in as session "own" for `guilds`. User 73 may manage every server,
-    /// except 101 while `lost` is set. `on_read` sees each path before the
-    /// answer and picks its status.
+    /// 73) in as session "own" for `guilds`. Every user may manage every server,
+    /// except user 73 server 101 while `lost` is set. `on_read` sees each path
+    /// before the answer and picks its status.
     async fn start_alert_discord(
         st: &mut AppState,
         guilds: &[&str],
@@ -10015,10 +10032,11 @@ mod tests {
             let path = uri.path();
             let status = on_read(path);
             let guild = path.split('/').nth(2).unwrap_or_default();
-            let answer = if path.ends_with("/members/73") {
-                let denied = guild == "101" && lost.load(std::sync::atomic::Ordering::SeqCst);
+            let answer = if let Some(user) = path.split('/').nth(4) {
+                let lost = lost.load(std::sync::atomic::Ordering::SeqCst);
+                let denied = lost && guild == "101" && user == "73";
                 let roles = if denied { vec![] } else { vec!["7"] };
-                json!({"user":{"id":"73"},"roles":roles})
+                json!({"user":{"id":user},"roles":roles})
             } else {
                 json!({"id":guild,"owner_id":"42","roles":[{"id":"7","permissions":"32"}]})
             };
@@ -10950,6 +10968,201 @@ mod tests {
         let inbox = inbox_page(&st, &client).await;
         assert_eq!(inbox["alerts"], json!([]));
         assert_eq!(inbox["verification_pending"], false);
+        server.abort();
+        drop(st);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// Link Discord user `uid` to account "a". Does nothing if it is linked
+    /// already.
+    fn add_alert_user(st: &AppState, uid: &str) {
+        let mut acct = st.store.get_account("a").unwrap();
+        if acct.has_identity("discord", uid) {
+            return;
+        }
+        acct.identities.push(LinkedIdentity {
+            provider: "discord".into(),
+            provider_user_id: uid.into(),
+            username: None,
+        });
+        st.store.save_account(&acct).unwrap();
+    }
+
+    /// Unlink it and free its index. Session "own" stays signed in.
+    fn drop_alert_user(st: &AppState, uid: &str) {
+        let mut acct = st.store.get_account("a").unwrap();
+        acct.identities
+            .retain(|i| !(i.provider == "discord" && i.provider_user_id == uid));
+        st.store.save_account(&acct).unwrap();
+        st.store.clear_identity_index("discord", uid).unwrap();
+    }
+
+    #[tokio::test]
+    async fn discord_user_linked_during_a_refusal_leaves_the_check_open() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (mut st, path) = test_dashboard_state();
+        let linking = Arc::new(AtomicBool::new(false));
+        let absent = Arc::new(AtomicBool::new(false));
+        let (live, link_now, no_member) = (st.clone(), linking.clone(), absent.clone());
+        let respond = move |path: &str| {
+            if path == "/guilds/101/members/73" && link_now.swap(false, Ordering::SeqCst) {
+                add_alert_user(&live, "74");
+            }
+            if path == "/guilds/101/members/74" && no_member.load(Ordering::SeqCst) {
+                return StatusCode::NOT_FOUND;
+            }
+            StatusCode::OK
+        };
+        // Discord refuses user 73 and would grant user 74.
+        let lost = Arc::new(AtomicBool::new(true));
+        let server = start_alert_discord(&mut st, &["101"], &lost, respond).await;
+        push_warning(&st, "w101", "101", 1);
+        let client = ticket_client(&[]);
+        let selected = ticket_client(&[("guild", "101")]);
+        let scoped = ticket_client(&[("scope", "guild:101")]);
+
+        // Refusing the only linked user is a complete answer.
+        let inbox = inbox_page(&st, &client).await;
+        assert_eq!(inbox["verification_pending"], false);
+        assert_eq!(inbox["alerts"], json!([]));
+
+        // Each request starts with user 73 alone. User 74 is linked while
+        // Discord is asked about 73, so the refusal doesn't cover 74.
+        let start_with_73 = || {
+            add_alert_user(&st, "74");
+            drop_alert_user(&st, "74");
+            linking.store(true, Ordering::SeqCst);
+        };
+        for query in [&client, &selected] {
+            start_with_73();
+            let inbox = inbox_page(&st, query).await;
+            assert_eq!(inbox["verification_pending"], true, "{query:?}");
+            assert_eq!(inbox["alerts"], json!([]), "{query:?}");
+        }
+        start_with_73();
+        let count = unread_count(&st, &client).await;
+        assert_eq!(count["verification_pending"], true);
+        assert_eq!(count["unread"], 0);
+        start_with_73();
+        let bulk = read_all(&st, &client).await;
+        assert_eq!(bulk["ok"], false);
+        assert_eq!(bulk["incomplete"], true);
+        assert_eq!(bulk["marked"], 0);
+
+        // The warning stays hidden, and a team viewer is told to try again.
+        start_with_73();
+        let missing = read_one(&st, "missing", &scoped).await;
+        assert_eq!(missing.0, StatusCode::NOT_FOUND);
+        start_with_73();
+        assert_eq!(read_one(&st, "w101", &scoped).await, missing);
+        seed_ops_team(&st, "101");
+        join_ops(&st.store, TeamRole::Viewer);
+        start_with_73();
+        let (status, _) = read_one(&st, "w101", &scoped).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(!is_read(&st, "w101"));
+
+        // Both are linked now, so the next check covers both, granted or not.
+        for refused in [false, true] {
+            absent.store(refused, Ordering::SeqCst);
+            let inbox = inbox_page(&st, &client).await;
+            assert_eq!(inbox["verification_pending"], false, "{refused}");
+            assert_eq!(inbox["alerts"][0]["can_acknowledge"], !refused);
+            let (status, _) = read_one(&st, "w101", &scoped).await;
+            let expected = if refused {
+                StatusCode::FORBIDDEN
+            } else {
+                StatusCode::OK
+            };
+            assert_eq!(status, expected);
+            st.store.mark_alert_read("w101", false).unwrap();
+        }
+        server.abort();
+        drop(st);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn grant_outlives_a_new_link_but_not_the_unlink_of_its_user() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (mut st, path) = test_dashboard_state();
+        let change = Arc::new(AtomicBool::new(false));
+        let unlink = Arc::new(AtomicBool::new(false));
+        let (live, change_now, unlinks) = (st.clone(), change.clone(), unlink.clone());
+        // While Discord is asked about the first user, link user 74 or unlink
+        // the very user it is about to grant.
+        let respond = move |path: &str| {
+            let Some(uid) = path.strip_prefix("/guilds/101/members/") else {
+                return StatusCode::OK;
+            };
+            if change_now.swap(false, Ordering::SeqCst) {
+                if unlinks.load(Ordering::SeqCst) {
+                    drop_alert_user(&live, uid);
+                } else {
+                    add_alert_user(&live, "74");
+                }
+            }
+            StatusCode::OK
+        };
+        let lost = Arc::new(AtomicBool::new(false));
+        let server = start_alert_discord(&mut st, &["101"], &lost, respond).await;
+        push_warning(&st, "w101", "101", 1);
+        let client = ticket_client(&[]);
+        let scoped = ticket_client(&[("scope", "guild:101")]);
+        // Starts with both users linked if one gets unlinked, else with 73.
+        let start = |unlinked: bool| {
+            add_alert_user(&st, "73");
+            add_alert_user(&st, "74");
+            if !unlinked {
+                drop_alert_user(&st, "74");
+            }
+            unlink.store(unlinked, Ordering::SeqCst);
+            change.store(true, Ordering::SeqCst);
+        };
+
+        // The grant of a user still linked is complete. Without that user it
+        // releases nothing, and the other user hasn't been checked.
+        for unlinked in [false, true] {
+            let rows: &[&str] = if unlinked { &[] } else { &["w101"] };
+            start(unlinked);
+            let inbox = inbox_page(&st, &client).await;
+            assert_eq!(inbox["verification_pending"], unlinked);
+            assert_eq!(alert_ids(&inbox), rows);
+
+            start(unlinked);
+            let count = unread_count(&st, &client).await;
+            assert_eq!(count["verification_pending"], unlinked);
+            assert_eq!(count["unread"], rows.len());
+
+            start(unlinked);
+            let bulk = read_all(&st, &client).await;
+            assert_eq!(bulk["incomplete"], unlinked);
+            assert_eq!(bulk["marked"], rows.len());
+            assert_eq!(is_read(&st, "w101"), !unlinked);
+            st.store.mark_alert_read("w101", false).unwrap();
+
+            start(unlinked);
+            let (status, _) = read_one(&st, "w101", &scoped).await;
+            let expected = if unlinked {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::OK
+            };
+            assert_eq!(status, expected);
+            assert_eq!(is_read(&st, "w101"), !unlinked);
+            st.store.mark_alert_read("w101", false).unwrap();
+        }
+        seed_ops_team(&st, "101");
+        join_ops(&st.store, TeamRole::Viewer);
+        start(true);
+        let (status, _) = read_one(&st, "w101", &scoped).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(!is_read(&st, "w101"));
+
+        // The next request checks the remaining user and gets its grant.
+        let inbox = inbox_page(&st, &client).await;
+        assert_eq!(inbox["verification_pending"], false);
+        assert_eq!(inbox["alerts"][0]["can_acknowledge"], true);
         server.abort();
         drop(st);
         std::fs::remove_file(path).unwrap();

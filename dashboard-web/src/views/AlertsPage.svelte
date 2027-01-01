@@ -83,7 +83,8 @@
     loading = false;
     // The select already shows the chosen server, so keep it after an error too.
     guild = server;
-    if (!r.ok) {
+    // An answer without a list is a failed load, not an empty inbox.
+    if (!r.ok || !Array.isArray(r.body.alerts)) {
       alerts = [];
       canMarkAll = false;
       nextCursor = "";
@@ -96,8 +97,9 @@
     cursors = r.body.page_reset ? [] : history;
     guilds = [...new Set((r.body.scopes ?? []).filter(s => s.startsWith("guild:")).map(s => s.slice(6)))];
     nextCursor = r.body.next_cursor ?? "";
-    verificationPending = r.body.verification_pending ?? false;
-    alerts = r.body.alerts || [];
+    // Only an explicit false confirms a complete list, an older server omits the field.
+    verificationPending = r.body.verification_pending !== false;
+    alerts = r.body.alerts;
     canMarkAll = !guild && (r.body.can_mark_all ?? (alerts.length >= pageSize || alerts.some(canMark)));
   }
 

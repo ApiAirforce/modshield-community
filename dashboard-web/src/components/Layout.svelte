@@ -45,9 +45,11 @@
         return;
       }
       unread = r.body.unread;
-      countIssue = r.body.verification_pending
-        ? "There may be more unread alerts. Discord access could not be verified for every server. Open Alerts to check again."
-        : "";
+      const pending = r.body.verification_pending;
+      // Only an explicit false confirms the count. Older servers omit the field.
+      if (pending === false) countIssue = "";
+      else if (pending) countIssue = "There may be more unread alerts. Discord access could not be verified for every server. Open Alerts to check again.";
+      else countIssue = "There may be more unread alerts. The server did not confirm that this count is complete.";
     }
     void loadUnread();
     const timer = window.setInterval(loadUnread, 60000);

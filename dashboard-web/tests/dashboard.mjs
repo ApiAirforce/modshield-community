@@ -60,6 +60,8 @@ const alertOptIn = {cursor_version:"2", ticket_alerts:"1"};
 // State of the "sparse" list: a Discord check is still open, the team role grants read access.
 let openChecks = false;
 let teamRole = false;
+// Number of unread alerts on an older server after a rollback, undefined for the current server.
+let oldUnread;
 // Six servers with an open ticket warning each, so that start positions 4 and 5 exist.
 const rotatingServers = ["100", "101", "102", "103", "999123", "999124"];
 const markedServers = new Set();
@@ -105,6 +107,13 @@ async function respond(route) {
     }
     if (request.method() === "POST") alertPosts.push({path, ...query});
     else (path === "/api/alerts" ? alertQueries : countQueries).push(query);
+  }
+  // The older server sends neither verification_pending nor the other newer fields.
+  if (oldUnread !== undefined && path === "/api/alerts/unread-count") return send({unread:oldUnread});
+  if (oldUnread !== undefined && path === "/api/alerts") {
+    return send({alerts:Array.from({length:oldUnread}, (_,i) => ({
+      ...ordinaryAlert, id:"old-" + i, read:false, can_acknowledge:undefined,
+    }))});
   }
   if (path === "/api/alerts/unread-count") {
     return send(paginated === "sparse"
@@ -174,7 +183,7 @@ async function respond(route) {
       verification_pending:pending, verification_start:0, has_more:more,
       next_cursor:more ? prefix + end.created_unix + ":" + end.id : null, can_mark_all:false});
   }
-  if (path === "/api/alerts") return send({alerts:[protectedAlert, ordinaryAlert], verification_start:3, can_mark_all:olderUnread || !ordinaryAlert.read || protectedAlert.can_acknowledge});
+  if (path === "/api/alerts") return send({alerts:[protectedAlert, ordinaryAlert], verification_pending:false, verification_start:3, can_mark_all:olderUnread || !ordinaryAlert.read || protectedAlert.can_acknowledge});
   if (path === "/api/alerts/notice/read" && request.method() === "POST") {
     ordinaryAlert.read = true;
     return send({ok:true});
@@ -611,6 +620,33 @@ try {
   await refreshAlerts.click();
   await emptyInbox.waitFor();
   assert.equal(await warningTitle.count(),0);
+
+  // An older server does not say whether its answer is complete. Zero must not look like an
+  // empty inbox, and a known number is only a lower bound.
+  const overviewPending = page.getByText(/Select a server to check it separately/);
+  oldUnread = 0;
+  await page.goto(origin + "/alerts");
+  await overviewPending.waitFor();
+  assert.equal(await emptyInbox.count(),0);
+  await dashboardNav.getByRole("link",{name:/^Alerts\s*…$/}).waitFor();
+  await alertsDescription("Alert count incomplete");
+  oldUnread = 3;
+  await page.goto(origin + "/alerts");
+  await overviewPending.waitFor();
+  assert.equal(await pending.count(),3);
+  await dashboardNav.getByRole("link",{name:/^Alerts\s*3\+$/}).waitFor();
+  await alertsDescription("Alert count incomplete");
+
+  // The current server confirms an empty list explicitly. An answer without a list is an error.
+  oldUnread = undefined;
+  await page.goto(origin + "/alerts");
+  await emptyInbox.waitFor();
+  assert.equal(await overviewPending.count(),0);
+  await page.route(url => url.pathname === "/api/alerts",
+    route => route.fulfill({json:{verification_pending:false}}), {times:1});
+  await refreshAlerts.click();
+  await page.getByText("Failed to load alerts",{exact:true}).waitFor();
+  assert.equal(await emptyInbox.count(),0);
 
   // A complete count shows its number without the incomplete status.
   paginated = false;
