@@ -62,8 +62,9 @@ let openChecks = false;
 let teamRole = false;
 // Number of unread alerts on an older server after a rollback, undefined for the current server.
 let oldUnread;
-// Additional fields in the alert list of that older server.
+// Additional fields in the alert list and the counter of that older server.
 let oldListFields = {};
+let oldCountFields = {};
 // The first server with pages filters by guild and refuses v2 cursors. The one before ignores both.
 let oldPages = false;
 // Six servers with an open ticket warning each, so that start positions 4 and 5 exist.
@@ -112,8 +113,8 @@ async function respond(route) {
     if (request.method() === "POST") alertPosts.push({path, ...query});
     else (path === "/api/alerts" ? alertQueries : countQueries).push(query);
   }
-  // The older server never sends verification_version, and its counter has no pending flag.
-  if (oldUnread !== undefined && path === "/api/alerts/unread-count") return send({unread:oldUnread});
+  // The older server never sends verification_version, not even together with a pending flag.
+  if (oldUnread !== undefined && path === "/api/alerts/unread-count") return send({unread:oldUnread, ...oldCountFields});
   if (oldUnread !== undefined && path === "/api/alerts") {
     const list = {alerts:Array.from({length:oldUnread}, (_,i) => ({
       ...ordinaryAlert, id:"old-" + i, read:false, can_acknowledge:undefined,
@@ -129,8 +130,8 @@ async function respond(route) {
   }
   if (path === "/api/alerts/unread-count") {
     return send(paginated === "sparse"
-      ? {unread:teamRole ? 1 : 0, verification_pending:openChecks}
-      : {unread:2, verification_pending:false});
+      ? {unread:teamRole ? 1 : 0, verification_version:1, verification_pending:openChecks}
+      : {unread:2, verification_version:1, verification_pending:false});
   }
   if (path === "/api/alerts" && paginated === "sparse") {
     // The pending state comes from the open check alone, even without a visible warning.
@@ -638,38 +639,55 @@ try {
   await emptyInbox.waitFor();
   assert.equal(await warningTitle.count(),0);
 
-  // An older server does not say whether its answer is complete. Zero must not look like an
-  // empty inbox, and a known number is only a lower bound.
+  // An older server does not say whether its answer is complete. Some send false even when a
+  // check is unfinished, like the real list of ac2d80c9. Without the version marker that confirms
+  // neither the list nor the counter. Zero must not look like an empty inbox, and a known number
+  // is only a lower bound.
   const overviewPending = page.getByText(/Select a server to check it separately/);
-  oldUnread = 0;
-  await page.goto(origin + "/alerts");
-  await overviewPending.waitFor();
-  assert.equal(await emptyInbox.count(),0);
-  await dashboardNav.getByRole("link",{name:/^Alerts\s*…$/}).waitFor();
-  await alertsDescription("Alert count incomplete");
-  oldUnread = 3;
-  await page.goto(origin + "/alerts");
-  await overviewPending.waitFor();
-  assert.equal(await pending.count(),3);
-  await dashboardNav.getByRole("link",{name:/^Alerts\s*3\+$/}).waitFor();
-  await alertsDescription("Alert count incomplete");
+  const unconfirmedAccess = page.getByText("This server version cannot confirm ticket access. Refresh to try again.",{exact:true});
+  // Without a usable filter, neither a select nor any text may offer to choose a server.
+  const noServerChoice = async () => {
+    assert.equal(await serverFilter.count(),0);
+    assert.equal(await page.getByText(/select a server/i).count(),0);
+  };
+  for (const fields of [{}, {verification_pending:false}]) {
+    oldListFields = oldCountFields = fields;
+    for (const [count, name] of [[0, /^Alerts\s*…$/], [3, /^Alerts\s*3\+$/]]) {
+      oldUnread = count;
+      await page.goto(origin + "/alerts");
+      await unconfirmedAccess.waitFor();
+      await noServerChoice();
+      assert.equal(await emptyInbox.count(),0);
+      assert.equal(await pending.count(),count);
+      await dashboardNav.getByRole("link",{name}).waitFor();
+      await alertsDescription("Alert count incomplete");
+    }
+  }
+  // The notice after a partial Mark all read follows the same rule.
+  olderUnread = true;
+  assert.deepEqual(await alertQuery(() => markAll.click()), freshList);
+  await incompleteNotice.waitFor();
+  await unconfirmedAccess.waitFor();
+  await noServerChoice();
 
-  // The real list of ac2d80c9 sends false even when a check is unfinished. Without the version
-  // marker that is no confirmation either.
-  oldUnread = 0;
-  oldListFields = {verification_pending:false};
-  await page.goto(origin + "/alerts");
-  await overviewPending.waitFor();
-  assert.equal(await emptyInbox.count(),0);
-  await dashboardNav.getByRole("link",{name:/^Alerts\s*…$/}).waitFor();
-  await alertsDescription("Alert count incomplete");
-
-  // The current server confirms an empty list explicitly. An answer without a list is an error.
+  // The current server confirms an empty list explicitly.
   oldUnread = undefined;
   await page.goto(origin + "/alerts");
   await emptyInbox.waitFor();
   assert.equal(await overviewPending.count(),0);
-  await page.route(url => url.pathname === "/api/alerts",
+  assert.equal(await unconfirmedAccess.count(),0);
+  // With an open check but no server to choose, only a refresh is suggested.
+  const isAlertList = url => url.pathname === "/api/alerts";
+  await page.route(isAlertList, route => route.fulfill({json:{
+    alerts:[], scopes:["account:1"], verification_version:1, verification_pending:true,
+  }}), {times:1});
+  await refreshAlerts.click();
+  await pendingAccess.waitFor();
+  await noServerChoice();
+  assert.equal(await unconfirmedAccess.count(),0);
+  assert.equal(await emptyInbox.count(),0);
+  // An answer without a list is an error.
+  await page.route(isAlertList,
     route => route.fulfill({json:{verification_version:1, verification_pending:false}}), {times:1});
   await refreshAlerts.click();
   await page.getByText("Failed to load alerts",{exact:true}).waitFor();
@@ -684,7 +702,8 @@ try {
     for (const scope of oldScopes) await page.getByText("Old notice " + scope,{exact:true}).waitFor();
     // Long enough for repeated reloads to show up in alertQueries.
     await page.waitForTimeout(500);
-    assert.equal(await serverFilter.count() ? await serverFilter.inputValue() : "", "");
+    await unconfirmedAccess.waitFor();
+    await noServerChoice();
     assert.equal(await nextAlerts.count() + await previousAlerts.count(),0);
     assert.equal(await page.getByText("invalid alert cursor",{exact:true}).count(),0);
   };
@@ -726,7 +745,6 @@ try {
 
   // Any other error of the next page stays visible without a reload. If the overview is refused
   // too, its error is shown and it is not loaded again.
-  const isAlertList = url => url.pathname === "/api/alerts";
   for (const [status, error, reloads] of [
     [503, "unavailable", []],
     [400, "bad request", []],

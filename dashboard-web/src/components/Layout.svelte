@@ -35,7 +35,7 @@
     let shown = 0;
     async function loadUnread() {
       const turn = ++sent;
-      const r = await api<{ unread?: number; verification_pending?: boolean }>("/api/alerts/unread-count?cursor_version=2&ticket_alerts=1");
+      const r = await api<{ unread?: number; verification_pending?: boolean; verification_version?: number }>("/api/alerts/unread-count?cursor_version=2&ticket_alerts=1");
       // A slow answer must not replace a newer one.
       if (!active || turn < shown) return;
       shown = turn;
@@ -46,8 +46,8 @@
       }
       unread = r.body.unread;
       const pending = r.body.verification_pending;
-      // Only an explicit false confirms the count. Older servers omit the field.
-      if (pending === false) countIssue = "";
+      // Like for the list, only the version marker makes an explicit false reliable.
+      if (r.body.verification_version === 1 && pending === false) countIssue = "";
       else if (pending) countIssue = "There may be more unread alerts. Discord access could not be verified for every server. Open Alerts to check again.";
       else countIssue = "There may be more unread alerts. The server did not confirm that this count is complete.";
     }

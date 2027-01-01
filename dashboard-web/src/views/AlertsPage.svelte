@@ -61,7 +61,16 @@
   let err = $state<string | null>(null);
   let seq = 0;
   // Whether the last loaded list had the version marker, which also confirms the server filter.
-  let listMarked = false;
+  let listMarked = $state(false);
+  // Only suggest the server filter while it is offered and no server is chosen.
+  const canPickServer = $derived(guilds.length > 0 && !guild);
+  const pendingText = $derived(
+    !listMarked
+      ? "This server version cannot confirm ticket access. Refresh to try again."
+      : canPickServer
+        ? "Some Discord access checks are pending. Select a server to check it separately."
+        : "Discord access could not be verified. Refresh to try again.",
+  );
 
   // Drops the chosen server and the page navigation, then loads the plain overview.
   async function loadOverview(partial: boolean): Promise<void> {
@@ -70,6 +79,7 @@
     guild = "";
     cursors = [];
     nextCursor = "";
+    verificationPending = false;
     await load([], "", false, partial);
   }
 
@@ -216,12 +226,12 @@
   {/if}
   {#if incomplete}
     <p class="text-sm text-muted-foreground" role="status">
-      Some servers could not be verified. Alerts there may still be unread. Refresh to retry or select a server.
+      Some servers could not be verified. Alerts there may still be unread. {canPickServer ? "Refresh to retry or select a server." : "Refresh to retry."}
     </p>
   {/if}
   {#if verificationPending}
     <p class="text-sm text-muted-foreground" role="status">
-      {guild ? "Discord access could not be verified. Refresh to try again." : "Some Discord access checks are pending. Select a server to check it separately."}
+      {pendingText}
     </p>
   {/if}
 
