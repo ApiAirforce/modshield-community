@@ -27,6 +27,7 @@ use std::cmp::Reverse;
 
 use airforce_modbot_core::cases::next_case_number;
 use airforce_modbot_core::link_filter::next_strike_count;
+use airforce_modbot_core::ticket_queue::TicketQueueState;
 use airforce_modbot_core::tickets::{SupportTicket, TicketStatus};
 use airforce_modbot_core::{
     guild_blob_key, level_for_xp, Case, CaseAction, ConfigStore, JailRecord, JailStore, LinkStrike,
@@ -3389,6 +3390,10 @@ impl RedbStore {
             cfg.insert(key.as_str(), alert.id.as_str())
                 .map_err(|e| e.to_string())?;
         }
+        self.commit_checked(w)
+    }
+
+    fn commit_checked(&self, w: redb::WriteTransaction) -> Result<(), String> {
         #[cfg(test)]
         if self
             .fail_next_commit
@@ -3399,11 +3404,29 @@ impl RedbStore {
         w.commit().map_err(|e| e.to_string())
     }
 
-    pub(crate) fn clear_ticket_alert(&self, channel: u64) -> Result<(), String> {
-        if self.ticket_alert_active(channel) {
-            self.del_key(CONFIG, &Self::incident_key(channel))?;
+    /// Persist the confirmed queue placement and release suppression together.
+    /// A repair of the current status has no queue state to write.
+    pub(crate) fn confirm_ticket_placement(
+        &self,
+        channel: u64,
+        state: Option<&TicketQueueState>,
+    ) -> Result<(), String> {
+        let w = self.db.begin_write().map_err(|e| e.to_string())?;
+        {
+            let mut cfg = w.open_table(CONFIG).map_err(|e| e.to_string())?;
+            if let Some(state) = state {
+                if state.channel_id != channel.to_string() {
+                    return Err("ticket channel mismatch".into());
+                }
+                let key = TicketQueueState::key(&state.guild_id, &state.channel_id);
+                let json = serde_json::to_string(state).map_err(|e| e.to_string())?;
+                cfg.insert(key.as_str(), json.as_str())
+                    .map_err(|e| e.to_string())?;
+            }
+            cfg.remove(Self::incident_key(channel).as_str())
+                .map_err(|e| e.to_string())?;
         }
-        Ok(())
+        self.commit_checked(w)
     }
 
     pub fn push_alert(&self, alert: &Alert) -> Result<(), String> {

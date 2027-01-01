@@ -38,7 +38,7 @@ use airforce_modbot_core::ticket_queue::{
     TicketQueueState, Transition,
 };
 use airforce_modbot_core::tickets::TicketStatus;
-use airforce_modbot_core::{ConfigStore, TicketsConfig};
+use airforce_modbot_core::TicketsConfig;
 
 use crate::store::{Alert, RedbStore};
 
@@ -240,11 +240,10 @@ pub(crate) fn dashboard_closed(channel: u64) {
     set_reconciliation_notified(channel, false);
 }
 
-fn placement_confirmed(store: &RedbStore, channel: u64) {
+fn clear_incident(store: &RedbStore, channel: u64) -> Result<(), String> {
+    store.confirm_ticket_placement(channel, None)?;
     set_reconciliation_notified(channel, false);
-    if let Err(err) = store.clear_ticket_alert(channel) {
-        eprintln!("ticket queue: could not clear alert for {channel}: {err}");
-    }
+    Ok(())
 }
 
 fn set_reconciliation_notified(channel: u64, notified: bool) {
@@ -710,9 +709,10 @@ async fn set_parent(
     }
 }
 
-/// A completed move; `previous` is the parent before the move.
-struct Moved {
-    previous: Option<ChannelId>,
+enum Placement {
+    Skipped,
+    AlreadyThere,
+    Moved { previous: Option<ChannelId> },
 }
 
 /// Put the channel into the category for `status` when one applies and it
@@ -724,24 +724,24 @@ async fn place(
     cfg: &TicketsConfig,
     tier: &str,
     status: QueueStatus,
-) -> Result<Option<Moved>, ApplyError> {
+) -> Result<Placement, ApplyError> {
     let Some(target) = q::target_category(cfg, status, tier) else {
-        return Ok(None);
+        return Ok(Placement::Skipped);
     };
     let target = validate_category(http, guild_id, &target).await?;
     let parent = current_parent(http, guild_id, channel).await?;
     if parent == Some(target) {
-        return Ok(None);
+        return Ok(Placement::AlreadyThere);
     }
     set_parent(http, guild_id, channel, Some(target)).await?;
-    Ok(Some(Moved { previous: parent }))
+    Ok(Placement::Moved { previous: parent })
 }
 
 /// Move (if configured) and persist `status`. Caller holds the channel guard.
 #[allow(clippy::too_many_arguments)]
 async fn apply_status(
     http: &Http,
-    store: &impl ConfigStore,
+    store: &RedbStore,
     guild_id: GuildId,
     channel: ChannelId,
     cfg: &TicketsConfig,
@@ -750,7 +750,7 @@ async fn apply_status(
     status: QueueStatus,
     actor: Option<UserId>,
 ) -> Result<(), ApplyError> {
-    let moved = place(http, guild_id, channel, cfg, tier, status).await?;
+    let placement = place(http, guild_id, channel, cfg, tier, status).await?;
     let state = TicketQueueState {
         guild_id: guild_id.get().to_string(),
         channel_id: channel.get().to_string(),
@@ -760,11 +760,17 @@ async fn apply_status(
         updated_unix: chrono::Utc::now().timestamp(),
         updated_by: actor.map(|u| u.get().to_string()).unwrap_or_default(),
     };
-    if let Err(e) = state.save(store) {
-        if let Some(moved) = moved {
+    let confirmed = !matches!(placement, Placement::Skipped);
+    let saved = if confirmed {
+        store.confirm_ticket_placement(channel.get(), Some(&state))
+    } else {
+        state.save(store)
+    };
+    if let Err(e) = saved {
+        if let Placement::Moved { previous } = placement {
             // Keep channel placement and stored state in agreement.
             if let Err(ApplyError::Failed(back) | ApplyError::NeedsReconciliation(back)) =
-                set_parent(http, guild_id, channel, moved.previous).await
+                set_parent(http, guild_id, channel, previous).await
             {
                 return Err(ApplyError::NeedsReconciliation(format!(
                     "state save failed: {e}; not moved back: {back}"
@@ -772,6 +778,9 @@ async fn apply_status(
             }
         }
         return Err(ApplyError::Failed(format!("state save failed: {e}")));
+    }
+    if confirmed {
+        set_reconciliation_notified(channel.get(), false);
     }
     Ok(())
 }
@@ -844,7 +853,9 @@ pub async fn on_closed(store: &RedbStore, guild: &str, channel: ChannelId) {
     if let Err(e) = store.close_support_ticket_by_channel(guild, channel.get(), closed_unix) {
         eprintln!("⚠️ tickets record close failed: {e}");
     }
-    placement_confirmed(store, channel.get());
+    if let Err(e) = clear_incident(store, channel.get()) {
+        eprintln!("ticket queue: failed to clear incident on close for {channel}: {e}");
+    }
     let _ = store.forget_ticket(guild, channel.get());
     let ch = channel.get().to_string();
     if TicketQueueState::load(store, guild, &ch).is_some() {
@@ -1073,16 +1084,22 @@ async fn run_command(
             let placed = place(ctx.http(), guild_id, channel, cfg, &tier, target).await;
             let unconfirmed = matches!(placed, Err(ApplyError::NeedsReconciliation(_)));
             let text = match placed {
-                Ok(Some(_)) => {
-                    placement_confirmed(store, channel.get());
-                    format!(
-                        "Ticket is already **{}**; moved it to its category.",
-                        target.label()
-                    )
-                }
-                Ok(None) => {
-                    placement_confirmed(store, channel.get());
-                    format!("Ticket is already **{}**.", target.label())
+                Ok(Placement::Skipped) => format!(
+                    "Ticket is already **{}**. No category applies, so placement was not checked.",
+                    target.label()
+                ),
+                Ok(placement) => {
+                    if let Err(e) = clear_incident(store, channel.get()) {
+                        eprintln!("ticket queue: failed to clear incident for {channel}: {e}");
+                        "Category confirmed, but the alert state could not be saved. Please run the command again.".to_string()
+                    } else if matches!(placement, Placement::Moved { .. }) {
+                        format!(
+                            "Ticket is already **{}**; moved it to its category.",
+                            target.label()
+                        )
+                    } else {
+                        format!("Ticket is already **{}**.", target.label())
+                    }
                 }
                 Err(e) => {
                     eprintln!("⚠️ ticket queue: guild {guild} #{}: {e}", channel.get());
@@ -1135,7 +1152,6 @@ async fn run_command(
                 Ok(()) => {
                     // Replies older than this command must not override it.
                     guard.mark_applied(message.id.get());
-                    placement_confirmed(store, channel.get());
                     say(
                         ctx,
                         channel,
@@ -1255,9 +1271,7 @@ async fn route_batch(
         )
         .await
         {
-            Ok(()) => {
-                placement_confirmed(store, channel.get());
-            }
+            Ok(()) => {}
             Err(e) => {
                 eprintln!("⚠️ ticket queue: guild {guild} #{}: {e}", channel.get());
                 if matches!(e, ApplyError::NeedsReconciliation(_))
@@ -2139,16 +2153,99 @@ mod tests {
         assert_eq!(status, Some(QueueStatus::WaitingTeam));
     }
 
-    /// Config store whose writes always fail.
-    struct FailingStore;
+    #[tokio::test]
+    async fn only_confirmed_and_committed_placements_clear_incidents() {
+        let ch = 9_000_045;
+        let db = TempDb::new("confirm-alert");
+        let s = &db.store;
+        let gid = GuildId::new(1);
+        let cid = ChannelId::new(ch);
+        moving_cfg().save_for_guild(s, "1").unwrap();
+        s.remember_ticket("1", ch, 42).unwrap();
+        save_state(s, "1", ch, 42, QueueStatus::WaitingTeam);
+        let discord = MovingDiscord::start(ch, &[Edit::Unknown]).await;
+        discord.ticket.lock().unwrap().reject_messages = true;
+        route_batch(&discord.http, s, gid, cid, &[reply(771, 7)]).await;
+        assert!(s.ticket_alert_active(ch));
+        assert!(reconciliation_notified(ch));
+        {
+            let mut t = discord.ticket.lock().unwrap();
+            t.reject_messages = false;
+            t.readable = true;
+            t.parent = "9001".into();
+        }
+        let mut message = Message::default();
+        message.author.id = UserId::new(7);
+        message.guild_id = Some(gid);
+        message.channel_id = cid;
+        let guard = ChannelGuard::try_acquire(ch).unwrap();
+        let repair = StatusCommand::Set(QueueStatus::WaitingTeam);
+        tracking_cfg().save_for_guild(s, "1").unwrap();
+        message.id = serenity::all::MessageId::new(772);
+        run_command(&discord.http, s, &message, gid, repair, &guard).await;
+        assert!(s.ticket_alert_active(ch));
+        assert!(reconciliation_notified(ch));
+        apply_status(
+            &discord.http,
+            s,
+            gid,
+            cid,
+            &tracking_cfg(),
+            "42",
+            "",
+            QueueStatus::WaitingUser,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(saved_status(s, "1", ch), Some(QueueStatus::WaitingUser));
+        assert!(s.ticket_alert_active(ch));
+        assert!(reconciliation_notified(ch));
 
-    impl ConfigStore for FailingStore {
-        fn get_config_blob(&self, _key: &str) -> Option<String> {
+        // A failed commit leaves both the previous state and the alert intact.
+        s.fail_next_commit
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(apply_status(
+            &discord.http,
+            s,
+            gid,
+            cid,
+            &moving_cfg(),
+            "42",
+            "",
+            QueueStatus::WaitingTeam,
             None
+        )
+        .await
+        .is_err());
+        assert_eq!(saved_status(s, "1", ch), Some(QueueStatus::WaitingUser));
+        assert!(s.ticket_alert_active(ch));
+        assert!(reconciliation_notified(ch));
+        moving_cfg().save_for_guild(s, "1").unwrap();
+        discord.ticket.lock().unwrap().parent = "9002".into();
+        for (id, fail) in [(773, true), (774, false)] {
+            message.id = serenity::all::MessageId::new(id);
+            s.fail_next_commit
+                .store(fail, std::sync::atomic::Ordering::SeqCst);
+            run_command(
+                &discord.http,
+                s,
+                &message,
+                gid,
+                StatusCommand::Set(QueueStatus::WaitingUser),
+                &guard,
+            )
+            .await;
+            assert_eq!(s.ticket_alert_active(ch), fail);
+            assert_eq!(reconciliation_notified(ch), fail);
+            let t = discord.ticket.lock().unwrap();
+            assert_eq!(
+                t.answers.last().unwrap().contains("could not be saved"),
+                fail
+            );
         }
-        fn set_config_blob(&self, _key: &str, _json: &str) -> Result<(), String> {
-            Err("disk full".into())
-        }
+        drop(guard);
+        forget_channel(ch);
     }
 
     #[tokio::test]
@@ -2161,9 +2258,13 @@ mod tests {
         ];
         for (ch, script, flagged) in cases {
             let discord = MovingDiscord::start(ch, script).await;
+            let db = TempDb::new(&format!("rollback-{ch}"));
+            db.store
+                .fail_next_commit
+                .store(true, std::sync::atomic::Ordering::SeqCst);
             let err = apply_status(
                 &discord.http,
-                &FailingStore,
+                &db.store,
                 GuildId::new(1),
                 ChannelId::new(ch),
                 &moving_cfg(),

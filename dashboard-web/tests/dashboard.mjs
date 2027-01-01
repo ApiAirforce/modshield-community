@@ -45,6 +45,11 @@ let loggedIn = false;
 let saved;
 const assets = new Map();
 
+const protectedAlert = {
+  id:"ticket", title:"Check ticket placement", scope:"guild:123",
+  kind:"ticket_category_unconfirmed", severity:"warn", created_unix:1, read:false,
+};
+const ordinaryAlert = {...protectedAlert, id:"notice", title:"Notice", kind:"notice"};
 async function respond(route) {
   const request = route.request();
   const url = new URL(request.url());
@@ -73,7 +78,14 @@ async function respond(route) {
     return send({});
   }
   if (path === "/api/alerts/unread-count") return send({unread:2});
-  if (path === "/api/alerts") return send({alerts:[]});
+  if (path === "/api/alerts") return send({alerts:[protectedAlert, ordinaryAlert]});
+  if (path === "/api/alerts/ticket/read" && request.method() === "POST") {
+    return send({error:"You cannot acknowledge this alert"}, 403);
+  }
+  if (path === "/api/alerts/read-all" && request.method() === "POST") {
+    ordinaryAlert.read = true;
+    return send({marked:1});
+  }
   if (path === "/api/teams") return send([{...team, server_count:1, member_count:1}]);
   if (path === "/api/teams/7") return send(team);
   if (path === "/api/guilds/123/config") return send(config);
@@ -247,6 +259,14 @@ try {
   await heading("Account");
   await nav("Alerts");
   await heading("Alerts");
+  const pending = page.getByRole("button",{name:"Mark read", exact:true});
+  await pending.first().click();
+  await page.getByText("You cannot acknowledge this alert",{exact:true}).waitFor();
+  assert.equal(await pending.count(), 2);
+  await page.getByRole("button",{name:"Mark all read", exact:true}).click();
+  await pending.nth(1).waitFor({state:"detached"});
+  assert.equal(await pending.count(), 1);
+  assert.match(await pending.first().locator("xpath=ancestor::li[1]").innerText(), /Check ticket placement/);
   await nav("Servers");
   await heading("Servers");
   await width("servers");

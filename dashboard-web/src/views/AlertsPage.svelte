@@ -69,16 +69,23 @@
     };
   });
 
-  async function markRead(id: string) {
-    await api(`/api/alerts/${encodeURIComponent(id)}/read`, {
-      method: "POST",
-    });
-    alerts = alerts.map((a) => (a.id === id ? { ...a, read: true } : a));
-  }
-
-  async function markAll() {
-    await api("/api/alerts/read-all", { method: "POST" });
-    alerts = alerts.map((a) => ({ ...a, read: true }));
+  async function acknowledge(id?: string) {
+    if (loading) return;
+    const my = ++seq;
+    loading = true;
+    err = null;
+    const path = id === undefined
+      ? "/api/alerts/read-all"
+      : `/api/alerts/${encodeURIComponent(id)}/read`;
+    const result = await api(path, { method: "POST" });
+    if (my !== seq) return;
+    if (!result.ok) {
+      loading = false;
+      err = result.body.error || "Could not mark alerts as read";
+      return;
+    }
+    // A bulk update may skip protected alerts. Reload the server's view.
+    await load();
   }
 
   const unread = $derived(alerts.filter((a) => !a.read).length);
@@ -106,8 +113,8 @@
         type="button"
         size="sm"
         variant="secondary"
-        disabled={!unread}
-        onclick={() => void markAll()}
+        disabled={loading || !unread}
+        onclick={() => void acknowledge()}
       >
         <CheckCheck class="h-3.5 w-3.5" />
         Mark all read
@@ -178,7 +185,8 @@
                   type="button"
                   size="sm"
                   variant="ghost"
-                  onclick={() => void markRead(a.id)}
+                  disabled={loading}
+                  onclick={() => void acknowledge(a.id)}
                 >
                   Mark read
                 </Button>
