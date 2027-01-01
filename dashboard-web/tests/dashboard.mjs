@@ -64,6 +64,8 @@ let teamRole = false;
 let oldUnread;
 // Additional fields in the alert list of that older server.
 let oldListFields = {};
+// The first server with pages filters by guild and refuses v2 cursors. The one before ignores both.
+let oldPages = false;
 // Six servers with an open ticket warning each, so that start positions 4 and 5 exist.
 const rotatingServers = ["100", "101", "102", "103", "999123", "999124"];
 const markedServers = new Set();
@@ -113,9 +115,17 @@ async function respond(route) {
   // The older server never sends verification_version, and its counter has no pending flag.
   if (oldUnread !== undefined && path === "/api/alerts/unread-count") return send({unread:oldUnread});
   if (oldUnread !== undefined && path === "/api/alerts") {
-    return send({alerts:Array.from({length:oldUnread}, (_,i) => ({
+    const list = {alerts:Array.from({length:oldUnread}, (_,i) => ({
       ...ordinaryAlert, id:"old-" + i, read:false, can_acknowledge:undefined,
-    })), ...oldListFields});
+    })), ...oldListFields};
+    if (oldPages) {
+      // Its cursors look like "1333:notice-9", so it fails to read "v2" as a time.
+      const after = url.searchParams.get("after");
+      if (after && !/^-?\d+:/.test(after)) return send({error:"invalid alert cursor"}, 400);
+      const selected = url.searchParams.get("guild");
+      if (selected) list.alerts = list.alerts.filter(a => a.scope === "guild:" + selected);
+    }
+    return send(list);
   }
   if (path === "/api/alerts/unread-count") {
     return send(paginated === "sparse"
@@ -665,9 +675,10 @@ try {
   await page.getByText("Failed to load alerts",{exact:true}).waitFor();
   assert.equal(await emptyInbox.count(),0);
 
-  // The server is rolled back under an open tab. Its old list ignores guild and after, sends
-  // every scope and has no version marker. The view must return to the overview. It must not
-  // show these alerts under the chosen server or on an older page.
+  // The server is rolled back under an open tab. One older server ignores guild and after, the
+  // other one filters by guild and refuses the v2 cursor with 400. Both send every scope and no
+  // version marker. The view must return to the overview. It must not show these alerts under
+  // the chosen server or on an older page, and the refused cursor must not remain as an error.
   const oldScopes = ["guild:100", "guild:999123"];
   const plainOverview = async () => {
     for (const scope of oldScopes) await page.getByText("Old notice " + scope,{exact:true}).waitFor();
@@ -675,32 +686,35 @@ try {
     await page.waitForTimeout(500);
     assert.equal(await serverFilter.count() ? await serverFilter.inputValue() : "", "");
     assert.equal(await nextAlerts.count() + await previousAlerts.count(),0);
+    assert.equal(await page.getByText("invalid alert cursor",{exact:true}).count(),0);
   };
-  for (const chosen of [true, false]) {
-    oldUnread = undefined;
-    paginated = "paging";
-    await page.goto(origin + "/alerts");
-    await serverFilter.waitFor();
-    if (chosen) {
-      await serverFilter.selectOption("999123");
-      await warningTitle.waitFor();
+  for (const pages of [false, true]) {
+    // Next page of a chosen server, a server chosen in the overview, next page of the overview.
+    for (const [withGuild, withCursor] of [[true, true], [true, false], [false, true]]) {
+      oldUnread = undefined;
+      paginated = "paging";
+      await page.goto(origin + "/alerts");
+      await serverFilter.waitFor();
+      if (withGuild && withCursor) {
+        await serverFilter.selectOption("999123");
+        await warningTitle.waitFor();
+      }
+      oldPages = pages;
+      oldUnread = oldScopes.length;
+      oldListFields = {scopes:["account:1", ...oldScopes], alerts:oldScopes.map(scope => ({
+        ...ordinaryAlert, id:"old-" + scope, title:"Old notice " + scope, scope, read:false, can_acknowledge:undefined,
+      })), ...(pages && {can_mark_all:true, has_more:false, next_cursor:null, verification_pending:false})};
+      const first = alertQueries.length;
+      await (withCursor ? nextAlerts.click() : serverFilter.selectOption("999123"));
+      await plainOverview();
+      const [sent, ...reloads] = alertQueries.slice(first);
+      assert.equal(sent.guild, withGuild ? "999123" : undefined);
+      assert.equal(/^v2:/.test(sent.after ?? ""), withCursor);
+      // Exactly one reload follows, without the server and the cursor.
+      assert.deepEqual(reloads, [freshList]);
+      // The server is also gone from the next request.
+      assert.deepEqual(await alertQuery(() => refreshAlerts.click()), freshList);
     }
-    oldUnread = oldScopes.length;
-    oldListFields = {scopes:["account:1", ...oldScopes], alerts:oldScopes.map(scope => ({
-      ...ordinaryAlert, id:"old-" + scope, title:"Old notice " + scope, scope, read:false, can_acknowledge:undefined,
-    }))};
-    const first = alertQueries.length;
-    // Open the next page of the chosen server, or choose a server in the overview.
-    await (chosen ? nextAlerts.click() : serverFilter.selectOption("999123"));
-    await plainOverview();
-    const sent = alertQueries.slice(first);
-    assert.equal(sent[0].guild,"999123");
-    assert.equal("after" in sent[0],chosen);
-    // At most one reload follows, without the server and the cursor.
-    assert.ok(sent.length <= 2, "repeated reloads after a rollback");
-    if (sent.length === 2) assert.deepEqual(sent[1], freshList);
-    // The server is also gone from the next request.
-    assert.deepEqual(await alertQuery(() => refreshAlerts.click()), freshList);
   }
   // Opening the overview on the old server takes a single request.
   const opened = alertQueries.length;
@@ -708,6 +722,33 @@ try {
   await plainOverview();
   assert.deepEqual(alertQueries.slice(opened), [freshList]);
   oldUnread = undefined;
+  oldPages = false;
+
+  // Any other error of the next page stays visible without a reload. If the overview is refused
+  // too, its error is shown and it is not loaded again.
+  const isAlertList = url => url.pathname === "/api/alerts";
+  for (const [status, error, reloads] of [
+    [503, "unavailable", []],
+    [400, "bad request", []],
+    [400, "invalid alert cursor", [freshList]],
+  ]) {
+    await page.goto(origin + "/alerts");
+    await nextAlerts.waitFor();
+    const refused = [];
+    const refuse = route => {
+      refused.push(Object.fromEntries(new URL(route.request().url()).searchParams));
+      return route.fulfill({status, json:{error}});
+    };
+    await page.route(isAlertList, refuse);
+    await nextAlerts.click();
+    const message = page.getByText(error,{exact:true});
+    await message.waitFor();
+    await page.waitForTimeout(500);
+    assert.equal(await message.count(),1);
+    assert.match(refused[0].after, /^v2:/);
+    assert.deepEqual(refused.slice(1), reloads);
+    await page.unroute(isAlertList, refuse);
+  }
 
   // A complete count shows its number without the incomplete status.
   paginated = false;

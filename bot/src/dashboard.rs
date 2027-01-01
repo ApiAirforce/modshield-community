@@ -3080,11 +3080,51 @@ async fn alerts_unread_count(
         (s, scopes, AlertAuthority::default())
     };
     let unread = st.store.scoped_unread(&scopes);
-    let n = visible_alerts(&st, &current, &scopes, unread, &verified).len();
-    let verification_pending = !verified.pending.is_empty();
+    let (n, verification_pending) = count_unread(&st, &current, &scopes, unread, verified);
     Ok(Json(
         json!({ "unread": n, "verification_pending": verification_pending }),
     ))
+}
+
+// Access can change once more after the refresh. Decide last, with the rows
+// loaded and only once per server: its warnings count, or it still needs a
+// check, or no check could show them. Reading a role twice could hide a
+// warning and still call the count complete.
+fn count_unread(
+    st: &AppState,
+    session: &Session,
+    scopes: &[String],
+    unread: Vec<Alert>,
+    mut verified: AlertAuthority,
+) -> (usize, bool) {
+    let mut pending = false;
+    if verified.tickets {
+        let account = st.store.get_account(&session.account_id);
+        let active = account.as_ref().is_some_and(|a| !a.disabled);
+        let users = discord_users(account.as_ref());
+        let can_check = !st.bot_token.is_empty() && !users.is_empty();
+        let mut readable = std::collections::HashSet::new();
+        for guild in scopes.iter().filter_map(|s| s.strip_prefix("guild:")) {
+            let granted = verified.granted.get(guild);
+            if team_can_view_tickets(st, session, guild)
+                || (active && granted.is_some_and(|uid| users.contains(uid)))
+            {
+                readable.insert(guild.to_owned());
+            } else if can_check
+                && session.manages(guild)
+                && guild.parse::<u64>().is_ok_and(|id| id > 0)
+                && !verified.settles(guild, &users)
+            {
+                pending = true;
+            }
+        }
+        // The rows cover the scopes of the refresh. If a server came or went
+        // since then, they don't match the current access.
+        pending |= alert_scopes_for_session(st, session) != scopes;
+        verified.readable = Some(readable);
+    }
+    let visible = visible_alerts(st, session, scopes, unread, &verified);
+    (visible.len(), pending)
 }
 
 // Never serialize a ticket channel or count its warning based only on the
@@ -3165,6 +3205,9 @@ fn can_view_ticket_alerts(
 ) -> bool {
     if !verified.tickets {
         return false;
+    }
+    if let Some(readable) = &verified.readable {
+        return readable.contains(guild);
     }
     team_can_view_tickets(st, session, guild) || verified_manager(st, session, guild, verified)
 }
@@ -3336,6 +3379,8 @@ struct AlertAuthority {
     // Only candidates whose check timed out or never completed. This is
     // display state for a scoped retry, never authorization for a write.
     pending: std::collections::HashSet<String>,
+    // Set by `count_unread` only: the servers whose warnings it counts.
+    readable: Option<std::collections::HashSet<String>>,
 }
 
 impl AlertAuthority {
@@ -3347,6 +3392,18 @@ impl AlertAuthority {
         granted.is_some_and(|uid| users.contains(uid))
             || refused.is_some_and(|ids| users.iter().all(|user| ids.contains(user)))
     }
+}
+
+// The linked Discord identities the bot can look up.
+fn discord_users(account: Option<&Account>) -> Vec<String> {
+    account
+        .into_iter()
+        .flat_map(|a| &a.identities)
+        .filter(|i| {
+            i.provider == "discord" && i.provider_user_id.parse::<u64>().is_ok_and(|id| id > 0)
+        })
+        .map(|i| i.provider_user_id.clone())
+        .collect()
 }
 
 // The linked Discord identities and the servers where only a live check can
@@ -3361,17 +3418,7 @@ fn plan_alert_checks(
     if scopes.is_empty() || st.bot_token.is_empty() {
         return Default::default();
     }
-    let users: Vec<_> = st
-        .store
-        .get_account(&session.account_id)
-        .map(|account| account.identities)
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|i| {
-            i.provider == "discord" && i.provider_user_id.parse::<u64>().is_ok_and(|id| id > 0)
-        })
-        .map(|i| i.provider_user_id)
-        .collect();
+    let users = discord_users(st.store.get_account(&session.account_id).as_ref());
     if users.is_empty() {
         return Default::default();
     }
@@ -3415,6 +3462,10 @@ async fn verify_and_refresh(
         return Err(deny(StatusCode::FORBIDDEN, "session changed"));
     }
     let scopes = alert_scopes_for_session(st, &current);
+    if query == AlertQuery::Count {
+        // `count_unread` decides what is pending together with what it shows.
+        return Ok((current, scopes, verified));
+    }
     let (users, servers) =
         plan_alert_checks(st, &current, &select_scopes(&scopes, selected), query);
     verified.pending = servers
@@ -11041,6 +11092,57 @@ mod tests {
         assert_eq!(bulk["incomplete"], true);
         assert_eq!(bulk["marked"], 1);
         assert!(is_read(&st, "w101") && !is_read(&st, "w100"));
+        server.abort();
+        drop(st);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn count_stays_open_if_access_changes_after_the_refresh() {
+        async fn refresh(st: &AppState) -> (Session, Vec<String>, AlertAuthority) {
+            let headers = own_headers();
+            let session = require_session(st, &headers).unwrap();
+            verify_and_refresh(st, &headers, &session, None, AlertQuery::Count, None)
+                .await
+                .unwrap()
+        }
+        let (mut st, path) = test_dashboard_state();
+        seed_ops_team(&st, "100");
+        let lost = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ok = |_: &str| StatusCode::OK;
+        let server = start_alert_discord(&mut st, &["100"], &lost, ok).await;
+        push_warning(&st, "w100", "100", 2);
+        push_warning(&st, "w200", "200", 1);
+        // The rest of the handler, once the test has changed something.
+        let count = |(session, scopes, verified): (Session, Vec<String>, AlertAuthority)| {
+            let unread = st.store.scoped_unread(&scopes);
+            count_unread(&st, &session, &scopes, unread, verified)
+        };
+
+        // The viewer role that made a check of 100 unnecessary ends.
+        join_ops(&st.store, TeamRole::Viewer);
+        let refreshed = refresh(&st).await;
+        st.store.remove_member("ops", "a").unwrap();
+        assert_eq!(count(refreshed), (0, true));
+
+        // The granted user is unlinked, and the other one was never asked.
+        add_alert_user(&st, "74");
+        let refreshed = refresh(&st).await;
+        drop_alert_user(&st, &refreshed.2.granted["100"]);
+        assert_eq!(count(refreshed), (0, true));
+
+        // A new role in "ops" also adds server 200, whose rows aren't loaded.
+        let mut claim = st.store.team_for_guild("100").unwrap();
+        claim.guild = "200".into();
+        st.store.claim_guild(&claim).unwrap();
+        let refreshed = refresh(&st).await;
+        join_ops(&st.store, TeamRole::Viewer);
+        assert_eq!(count(refreshed), (1, true));
+
+        // Nothing changes during the next count, so it is complete.
+        let next = unread_count(&st, &ticket_client(&[])).await;
+        assert_eq!(next["unread"], 2);
+        assert_eq!(next["verification_pending"], false);
         server.abort();
         drop(st);
         std::fs::remove_file(path).unwrap();

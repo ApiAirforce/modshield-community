@@ -558,6 +558,15 @@ impl RedbStore {
 
     fn get_str(&self, table: TableDefinition<&str, &str>, key: &str) -> Option<String> {
         let r = self.db.begin_read().ok()?;
+        Self::get_str_in(&r, table, key)
+    }
+
+    /// [`Self::get_str`] inside the caller's read transaction.
+    fn get_str_in(
+        r: &redb::ReadTransaction,
+        table: TableDefinition<&str, &str>,
+        key: &str,
+    ) -> Option<String> {
         let t = r.open_table(table).ok()?;
         let v = t.get(key).ok()??;
         Some(v.value().to_string())
@@ -591,10 +600,18 @@ impl RedbStore {
         &self,
         table: TableDefinition<&str, &str>,
     ) -> Vec<T> {
-        let mut out = Vec::new();
         let Ok(r) = self.db.begin_read() else {
-            return out;
+            return Vec::new();
         };
+        Self::all_values_in(&r, table)
+    }
+
+    /// [`Self::all_values`] inside the caller's read transaction.
+    fn all_values_in<T: serde::de::DeserializeOwned>(
+        r: &redb::ReadTransaction,
+        table: TableDefinition<&str, &str>,
+    ) -> Vec<T> {
+        let mut out = Vec::new();
         let Ok(t) = r.open_table(table) else {
             return out;
         };
@@ -3648,10 +3665,14 @@ impl RedbStore {
     }
 
     /// The alerts of both tables in id order, ticket warnings included. Callers
-    /// decide who may see those.
+    /// decide who may see those. One transaction covers both tables. Otherwise an
+    /// alert that changes tables in between would show up twice or not at all.
     fn all_alerts(&self) -> Vec<Alert> {
-        let mut v = self.all_values::<Alert>(ALERTS);
-        v.extend(self.all_values::<Alert>(TICKET_ALERTS));
+        let Ok(r) = self.db.begin_read() else {
+            return Vec::new();
+        };
+        let mut v = Self::all_values_in::<Alert>(&r, ALERTS);
+        v.extend(Self::all_values_in::<Alert>(&r, TICKET_ALERTS));
         v.sort_by(|a, b| a.id.cmp(&b.id));
         v
     }
@@ -3678,8 +3699,10 @@ impl RedbStore {
     }
 
     pub fn get_alert(&self, id: &str) -> Option<Alert> {
-        self.get_str(ALERTS, id)
-            .or_else(|| self.get_str(TICKET_ALERTS, id))
+        // One transaction for both tables, as in `all_alerts`.
+        let r = self.db.begin_read().ok()?;
+        Self::get_str_in(&r, ALERTS, id)
+            .or_else(|| Self::get_str_in(&r, TICKET_ALERTS, id))
             .and_then(|s| serde_json::from_str(&s).ok())
     }
 
@@ -4850,5 +4873,27 @@ mod tests {
             assert_eq!(s.get_alert("a1").unwrap().kind, kind);
             assert_eq!(s.list_alerts(10).len(), 1);
         }
+    }
+
+    /// With one transaction per table a reader sees the alert twice on its way to
+    /// TICKET_ALERTS and misses it on its way back.
+    #[test]
+    fn alert_that_changes_tables_meanwhile_is_read_exactly_once() {
+        let ts = TempStore::new("alertsnapshot");
+        let s = &ts.store;
+        let write = |kind: &str| s.push_alert(&alert("a1", kind, 1)).unwrap();
+        write("notice");
+        std::thread::scope(|scope| {
+            let writer = scope.spawn(|| {
+                for _ in 0..50 {
+                    write(TICKET_ALERT_KIND);
+                    write("notice");
+                }
+            });
+            while !writer.is_finished() {
+                assert_eq!(ids(&s.all_alerts()), ["a1"]);
+                assert!(s.get_alert("a1").is_some());
+            }
+        });
     }
 }

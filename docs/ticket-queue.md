@@ -94,20 +94,47 @@ remove is not handled.
 
 ## Returning to an older version
 
-Protected ticket warnings have their own table. At startup, the bot moves
-existing ones out of the regular alert table in a single transaction, so either
-all of them move or none.
+Protected ticket warnings have their own table. At every start, the bot moves
+any that are still in the regular alert table, in a single transaction. If that
+fails, nothing is moved and the bot does not open the database.
 
-Before you return to an older version:
+The move does not make every older version safe. There is no general downgrade
+guarantee.
 
-1. Start the current version on this database and make sure it starts
-   successfully. This moves the existing warnings.
-2. Stop the bot and back up its database.
-3. Check who can sign in to the dashboard and who can read the backup.
+### Choose the target version
 
-Never run an older version on a database that still has protected warnings in
-the regular alert table. It would show them without checking current Discord
-access. This also applies to a restored backup from before the move.
+A target is acceptable only if one of these applies:
 
-Older versions cannot see the separate table, so protected warnings do not
-appear there. Do not copy their raw data back into the regular table.
+- It predates ticket warnings. It never writes them and cannot see the separate
+  table.
+- It writes ticket warnings only to the separate table and checks current
+  access before showing them.
+
+These are not acceptable, even after the move:
+
+- A version that writes new ticket warnings to the regular table and shows them
+  based on cached permissions, like the first versions with ticket warnings.
+- Any later build that still writes them to the regular table, even if it checks
+  current access itself. Another rollback could expose those warnings.
+
+To check a target, search its source code for `ticket_category_unconfirmed`. If
+there is no match, it predates ticket warnings. If there is one, make sure every
+write goes to the separate table. When in doubt, do not use that version.
+
+### Return to it
+
+1. Rehearse all steps on a copy of the database, with the exact target build and
+   a separate bot token.
+2. Start the current version on the live database and make sure it starts
+   successfully. This moves any remaining warnings.
+3. Stop the bot and back up its database. Check who can sign in to the dashboard
+   and who can read the backup.
+4. Start the target version. Make sure **Alerts** shows no ticket warnings to
+   accounts without access to them.
+5. If anything is wrong, stop it and start the current version again.
+
+Never open a database or backup from before the move with an older version.
+Start the current version on it first. Do the same before another rollback if a
+version that writes to the regular table has run in the meantime.
+
+Do not copy raw data from the separate table back into the regular one.

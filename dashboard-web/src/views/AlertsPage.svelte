@@ -63,6 +63,16 @@
   // Whether the last loaded list had the version marker, which also confirms the server filter.
   let listMarked = false;
 
+  // Drops the chosen server and the page navigation, then loads the plain overview.
+  async function loadOverview(partial: boolean): Promise<void> {
+    alerts = [];
+    guilds = [];
+    guild = "";
+    cursors = [];
+    nextCursor = "";
+    await load([], "", false, partial);
+  }
+
   async function load(history: string[] = cursors, server = guild, keepOrder = false, partial = false) {
     const my = ++seq;
     loading = true;
@@ -71,7 +81,8 @@
     const params = new URLSearchParams({ limit: String(pageSize), ...optIn });
     if (keepOrder && verificationStart !== undefined) params.set("start", String(verificationStart));
     if (server) params.set("guild", server);
-    if (history.length) params.set("after", history[history.length - 1]);
+    const after = history.length ? history[history.length - 1] : "";
+    if (after) params.set("after", after);
     const r = await api<{
       alerts?: Alert[];
       can_mark_all?: boolean;
@@ -86,6 +97,12 @@
     loading = false;
     // The select already shows the chosen server, so keep it after an error too.
     guild = server;
+    // An older server rejects the v2 cursor of a tab that was already open. The overview request
+    // has no cursor, so this happens only once. Every other error is shown below.
+    if (r.status === 400 && r.body.error === "invalid alert cursor" && after.startsWith("v2:")) {
+      await loadOverview(partial);
+      return;
+    }
     // An answer without a list is a failed load, not an empty inbox.
     if (!r.ok || !Array.isArray(r.body.alerts)) {
       alerts = [];
@@ -100,12 +117,7 @@
     // Older servers may ignore the filter or a cursor of the current server, so this answer can
     // be the wrong list. Load the plain overview instead, which never gets here a second time.
     if (!marked && (server || (listMarked && history.length && !r.body.page_reset))) {
-      alerts = [];
-      guilds = [];
-      guild = "";
-      cursors = [];
-      nextCursor = "";
-      await load([], "", false, partial);
+      await loadOverview(partial);
       return;
     }
     listMarked = marked;
