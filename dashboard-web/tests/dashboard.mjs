@@ -397,7 +397,12 @@ try {
   await nav("Alerts");
   await heading("Alerts");
   const pending = page.getByRole("button",{name:"Mark read", exact:true});
-  await pending.first().click();
+  // A protected warning is confirmed with its own scope, URL-encoded.
+  const [confirmation] = await Promise.all([
+    page.waitForRequest(r => new URL(r.url()).pathname === "/api/alerts/ticket/read"),
+    pending.first().click(),
+  ]);
+  assert.match(confirmation.url(), /[?&]scope=guild%3A123(&|$)/);
   await page.getByText("You cannot acknowledge this alert",{exact:true}).waitFor();
   assert.deepEqual(alertPosts.at(-1), {path:"/api/alerts/ticket/read", ...alertOptIn, scope:"guild:123"});
   assert.equal(await pending.count(), 2);
@@ -660,6 +665,50 @@ try {
   await page.getByText("Failed to load alerts",{exact:true}).waitFor();
   assert.equal(await emptyInbox.count(),0);
 
+  // The server is rolled back under an open tab. Its old list ignores guild and after, sends
+  // every scope and has no version marker. The view must return to the overview. It must not
+  // show these alerts under the chosen server or on an older page.
+  const oldScopes = ["guild:100", "guild:999123"];
+  const plainOverview = async () => {
+    for (const scope of oldScopes) await page.getByText("Old notice " + scope,{exact:true}).waitFor();
+    // Long enough for repeated reloads to show up in alertQueries.
+    await page.waitForTimeout(500);
+    assert.equal(await serverFilter.count() ? await serverFilter.inputValue() : "", "");
+    assert.equal(await nextAlerts.count() + await previousAlerts.count(),0);
+  };
+  for (const chosen of [true, false]) {
+    oldUnread = undefined;
+    paginated = "paging";
+    await page.goto(origin + "/alerts");
+    await serverFilter.waitFor();
+    if (chosen) {
+      await serverFilter.selectOption("999123");
+      await warningTitle.waitFor();
+    }
+    oldUnread = oldScopes.length;
+    oldListFields = {scopes:["account:1", ...oldScopes], alerts:oldScopes.map(scope => ({
+      ...ordinaryAlert, id:"old-" + scope, title:"Old notice " + scope, scope, read:false, can_acknowledge:undefined,
+    }))};
+    const first = alertQueries.length;
+    // Open the next page of the chosen server, or choose a server in the overview.
+    await (chosen ? nextAlerts.click() : serverFilter.selectOption("999123"));
+    await plainOverview();
+    const sent = alertQueries.slice(first);
+    assert.equal(sent[0].guild,"999123");
+    assert.equal("after" in sent[0],chosen);
+    // At most one reload follows, without the server and the cursor.
+    assert.ok(sent.length <= 2, "repeated reloads after a rollback");
+    if (sent.length === 2) assert.deepEqual(sent[1], freshList);
+    // The server is also gone from the next request.
+    assert.deepEqual(await alertQuery(() => refreshAlerts.click()), freshList);
+  }
+  // Opening the overview on the old server takes a single request.
+  const opened = alertQueries.length;
+  await page.goto(origin + "/alerts");
+  await plainOverview();
+  assert.deepEqual(alertQueries.slice(opened), [freshList]);
+  oldUnread = undefined;
+
   // A complete count shows its number without the incomplete status.
   paginated = false;
   ordinaryAlert.read = false;
@@ -667,14 +716,10 @@ try {
   await dashboardNav.getByRole("link",{name:/^Alerts\s*2$/}).waitFor();
   await alertsDescription("");
 
-  // An ordinary alert sends its scope too, URL-encoded.
-  const [confirmation] = await Promise.all([
-    page.waitForRequest(r => new URL(r.url()).pathname === "/api/alerts/notice/read"),
-    pending.click(),
-  ]);
-  assert.match(confirmation.url(), /[?&]scope=guild%3A123(&|$)/);
+  // An ordinary alert is confirmed without a scope. The other parameters stay.
+  await pending.click();
   await pending.waitFor({state:"detached"});
-  assert.deepEqual(alertPosts.at(-1), {path:"/api/alerts/notice/read", ...alertOptIn, scope:"guild:123"});
+  assert.deepEqual(alertPosts.at(-1), {path:"/api/alerts/notice/read", ...alertOptIn});
   await nav("Servers");
   await heading("Servers");
   await width("servers");

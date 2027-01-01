@@ -91,3 +91,23 @@ remove is not handled.
   changed or synced with the category.
 - Tickets opened before the queue was enabled are not moved automatically.
   Staff can start tracking one with `!ticket status …`.
+
+## Returning to an older version
+
+Protected ticket warnings have their own table. At startup, the bot moves
+existing ones out of the regular alert table in a single transaction, so either
+all of them move or none.
+
+Before you return to an older version:
+
+1. Start the current version on this database and make sure it starts
+   successfully. This moves the existing warnings.
+2. Stop the bot and back up its database.
+3. Check who can sign in to the dashboard and who can read the backup.
+
+Never run an older version on a database that still has protected warnings in
+the regular alert table. It would show them without checking current Discord
+access. This also applies to a restored backup from before the move.
+
+Older versions cannot see the separate table, so protected warnings do not
+appear there. Do not copy their raw data back into the regular table.

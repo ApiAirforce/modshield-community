@@ -77,7 +77,18 @@ const LEAD_MSGS: TableDefinition<&str, &str> = TableDefinition::new("lead_msgs")
 /// - `voice:{guild}:{YYYY-MM-DD}:{user}` → u64 seconds (Phase 2)
 const ACTIVITY: TableDefinition<&str, &str> = TableDefinition::new("activity");
 /// Dashboard / operator alerts (inbox). Keyed by alert id → [`Alert`] JSON.
+/// Versions that don't know [`TICKET_ALERTS`] show every row here to anyone whose
+/// session lists its scope. Write only through [`put_alert_in`], which keeps
+/// ticket warnings out.
 const ALERTS: TableDefinition<&str, &str> = TableDefinition::new("alerts");
+/// Alerts of kind [`TICKET_ALERT_KIND`], keyed like [`ALERTS`]. After a rollback
+/// an older version on the same file never reads this table.
+const TICKET_ALERTS: TableDefinition<&str, &str> = TableDefinition::new("ticket_alerts");
+/// The kind the dashboard shows only after a live Discord check.
+const TICKET_ALERT_KIND: &str = "ticket_category_unconfirmed";
+/// CONFIG key with the number of [`ALERTS`] rows when none was a ticket warning.
+/// No older version deletes alerts, so a row one of them adds changes the number.
+const ALERTS_CHECKED_KEY: &str = "alerts_without_tickets";
 
 /// Config-blob key recording which storage-key scheme the DB uses (so the
 /// one-shot legacy→multi-guild migration runs at most once).
@@ -105,6 +116,71 @@ pub struct TgChat {
 const TG_CHAT_PREFIX: &str = "tgchat:";
 /// CONFIG-key prefix for the Slack workspace registry.
 const SLACK_TEAM_PREFIX: &str = "slackteam:";
+
+/// Write one alert to the table for its kind inside the caller's transaction. An
+/// id stays unique across both tables, and the later write wins.
+fn put_alert_in(
+    w: &redb::WriteTransaction,
+    cfg: &mut redb::Table<'_, &'static str, &'static str>,
+    alert: &Alert,
+) -> Result<(), String> {
+    let json = serde_json::to_string(alert).map_err(|e| e.to_string())?;
+    let mut alerts = w.open_table(ALERTS).map_err(|e| e.to_string())?;
+    let mut tickets = w.open_table(TICKET_ALERTS).map_err(|e| e.to_string())?;
+    let (to, from) = if alert.kind == TICKET_ALERT_KIND {
+        (&mut tickets, &mut alerts)
+    } else {
+        (&mut alerts, &mut tickets)
+    };
+    from.remove(alert.id.as_str()).map_err(|e| e.to_string())?;
+    to.insert(alert.id.as_str(), json.as_str())
+        .map_err(|e| e.to_string())?;
+    let rows = alerts.len().map_err(|e| e.to_string())?;
+    cfg.insert(ALERTS_CHECKED_KEY, rows.to_string().as_str())
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Move ticket warnings written by an older version out of [`ALERTS`], unchanged,
+/// inside the transaction that opens the store. Scans only if that table has
+/// gained rows since the last check. A row whose kind can't be read stays, no
+/// version can load it as an alert.
+fn move_ticket_alerts_in(w: &redb::WriteTransaction) -> Result<(), String> {
+    let mut cfg = w.open_table(CONFIG).map_err(|e| e.to_string())?;
+    let mut alerts = w.open_table(ALERTS).map_err(|e| e.to_string())?;
+    let mut tickets = w.open_table(TICKET_ALERTS).map_err(|e| e.to_string())?;
+    let checked = cfg
+        .get(ALERTS_CHECKED_KEY)
+        .map_err(|e| e.to_string())?
+        .and_then(|v| v.value().parse::<u64>().ok());
+    if checked == Some(alerts.len().map_err(|e| e.to_string())?) {
+        return Ok(());
+    }
+    let mut found: Vec<(String, String)> = Vec::new();
+    for row in alerts.iter().map_err(|e| e.to_string())? {
+        let (id, raw) = row.map_err(|e| e.to_string())?;
+        let alert = serde_json::from_str::<serde_json::Value>(raw.value());
+        if alert.is_ok_and(|a| a["kind"] == TICKET_ALERT_KIND) {
+            found.push((id.value().to_string(), raw.value().to_string()));
+        }
+    }
+    for (id, raw) in &found {
+        let differs = tickets
+            .insert(id.as_str(), raw.as_str())
+            .map_err(|e| e.to_string())?
+            .is_some_and(|old| old.value() != raw.as_str());
+        if differs {
+            return Err(format!(
+                "ticket alert {id} differs between the tables alerts and ticket_alerts"
+            ));
+        }
+        alerts.remove(id.as_str()).map_err(|e| e.to_string())?;
+    }
+    let rows = alerts.len().map_err(|e| e.to_string())?;
+    cfg.insert(ALERTS_CHECKED_KEY, rows.to_string().as_str())
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
 
 /// A Slack workspace the bot has seen (Events API).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -468,6 +544,8 @@ impl RedbStore {
             w.open_table(LEADS).map_err(|e| e.to_string())?;
             w.open_table(LEAD_MSGS).map_err(|e| e.to_string())?;
         }
+        // On an error nothing is committed and there is no store to serve from.
+        move_ticket_alerts_in(&w)?;
         w.commit().map_err(|e| e.to_string())?;
         Ok(Self {
             db,
@@ -3500,11 +3578,7 @@ impl RedbStore {
                 cfg.insert(journal.as_str(), empty.as_str())
                     .map_err(|e| e.to_string())?;
             }
-            let json = serde_json::to_string(alert).map_err(|e| e.to_string())?;
-            let mut alerts = w.open_table(ALERTS).map_err(|e| e.to_string())?;
-            alerts
-                .insert(alert.id.as_str(), json.as_str())
-                .map_err(|e| e.to_string())?;
+            put_alert_in(&w, &mut cfg, alert)?;
             cfg.insert(key.as_str(), alert.id.as_str())
                 .map_err(|e| e.to_string())?;
         }
@@ -3565,8 +3639,21 @@ impl RedbStore {
     }
 
     pub fn push_alert(&self, alert: &Alert) -> Result<(), String> {
-        let j = serde_json::to_string(alert).map_err(|e| e.to_string())?;
-        self.put_str(ALERTS, &alert.id, &j)
+        let w = self.db.begin_write().map_err(|e| e.to_string())?;
+        {
+            let mut cfg = w.open_table(CONFIG).map_err(|e| e.to_string())?;
+            put_alert_in(&w, &mut cfg, alert)?;
+        }
+        w.commit().map_err(|e| e.to_string())
+    }
+
+    /// The alerts of both tables in id order, ticket warnings included. Callers
+    /// decide who may see those.
+    fn all_alerts(&self) -> Vec<Alert> {
+        let mut v = self.all_values::<Alert>(ALERTS);
+        v.extend(self.all_values::<Alert>(TICKET_ALERTS));
+        v.sort_by(|a, b| a.id.cmp(&b.id));
+        v
     }
 
     /// Insert unless the same `dedupe_key` was written within `window_secs`.
@@ -3592,13 +3679,14 @@ impl RedbStore {
 
     pub fn get_alert(&self, id: &str) -> Option<Alert> {
         self.get_str(ALERTS, id)
+            .or_else(|| self.get_str(TICKET_ALERTS, id))
             .and_then(|s| serde_json::from_str(&s).ok())
     }
 
     /// All alerts newest-first (operator-wide dump / retention helpers).
     #[allow(dead_code)]
     pub fn list_alerts(&self, limit: usize) -> Vec<Alert> {
-        let mut v = self.all_values::<Alert>(ALERTS);
+        let mut v = self.all_alerts();
         v.sort_by_key(|x| Reverse(x.created_unix));
         v.truncate(limit.clamp(1, 500));
         v
@@ -3609,7 +3697,7 @@ impl RedbStore {
     pub(crate) fn scoped_alerts(&self, scopes: &[String]) -> Vec<Alert> {
         let set: std::collections::HashSet<&str> = scopes.iter().map(|s| s.as_str()).collect();
         let mut v: Vec<Alert> = self
-            .all_values::<Alert>(ALERTS)
+            .all_alerts()
             .into_iter()
             .filter(|a| set.contains(a.scope.as_str()))
             .collect();
@@ -3639,7 +3727,7 @@ impl RedbStore {
     /// No page limit: bulk acknowledgement also handles older alerts.
     pub(crate) fn scoped_unread(&self, scopes: &[String]) -> Vec<Alert> {
         let visible: std::collections::HashSet<_> = scopes.iter().collect();
-        self.all_values::<Alert>(ALERTS)
+        self.all_alerts()
             .into_iter()
             .filter(|a| !a.read && visible.contains(&a.scope))
             .collect()
@@ -3652,7 +3740,7 @@ impl RedbStore {
     ) -> Result<u32, String> {
         let set: std::collections::HashSet<&str> = scopes.iter().map(|s| s.as_str()).collect();
         let mut n = 0u32;
-        for mut a in self.all_values::<Alert>(ALERTS) {
+        for mut a in self.all_alerts() {
             if !a.read && set.contains(a.scope.as_str()) && allowed(&a) {
                 a.read = true;
                 self.push_alert(&a)?;
@@ -4537,5 +4625,230 @@ mod tests {
         let hsum = s.summarize_community_activity("g1", now, 7, 10);
         assert_eq!(hsum.top_helpers[0].user_id, "helper");
         assert_eq!(hsum.top_helpers[0].count, 2);
+    }
+
+    // ── ticket warnings and older versions on the same file ──────────────────
+
+    /// The alert paths of versions without TICKET_ALERTS. They read and mark every
+    /// row of ALERTS by scope alone. Opening the file like this moves nothing.
+    struct OldVersion(Database);
+    impl OldVersion {
+        fn open(path: &str) -> Self {
+            Self(Database::create(path).unwrap())
+        }
+
+        fn put(&self, table: TableDefinition<&str, &str>, key: &str, value: &str) {
+            let w = self.0.begin_write().unwrap();
+            {
+                let mut t = w.open_table(table).unwrap();
+                t.insert(key, value).unwrap();
+            }
+            w.commit().unwrap();
+        }
+
+        fn push(&self, alert: &Alert) {
+            self.put(ALERTS, &alert.id, &serde_json::to_string(alert).unwrap());
+        }
+
+        fn listed(&self, scopes: &[String]) -> Vec<Alert> {
+            let r = self.0.begin_read().unwrap();
+            let t = r.open_table(ALERTS).unwrap();
+            let rows = t.iter().unwrap().flatten();
+            rows.filter_map(|(_, raw)| serde_json::from_str::<Alert>(raw.value()).ok())
+                .filter(|a| scopes.contains(&a.scope))
+                .collect()
+        }
+
+        /// The bulk acknowledgement. Returns the number it reports.
+        fn read_all(&self, scopes: &[String]) -> usize {
+            let mut unread = self.listed(scopes);
+            unread.retain(|a| !a.read);
+            for a in &mut unread {
+                a.read = true;
+                self.push(a);
+            }
+            unread.len()
+        }
+    }
+
+    /// An unread alert for server 100.
+    fn alert(id: &str, kind: &str, created_unix: i64) -> Alert {
+        Alert {
+            id: id.into(),
+            created_unix,
+            scope: "guild:100".into(),
+            severity: "warn".into(),
+            kind: kind.into(),
+            title: "Placement".into(),
+            body: String::new(),
+            href: String::new(),
+            read: false,
+            meta: serde_json::Value::Null,
+        }
+    }
+
+    fn ids(alerts: &[Alert]) -> Vec<&str> {
+        alerts.iter().map(|a| a.id.as_str()).collect()
+    }
+
+    /// The path of a database that a test opens more than once.
+    fn alert_db(tag: &str) -> String {
+        let name = format!("modbot-{tag}-{}.redb", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        let _ = std::fs::remove_file(&path);
+        path.to_str().unwrap().to_string()
+    }
+
+    #[test]
+    fn older_version_on_the_same_file_never_reads_a_ticket_warning() {
+        let path = alert_db("alerts-rollback");
+        // The scopes cached in a session. The old version checks nothing else,
+        // even if the user lost access to the server in the meantime.
+        let cached = ["guild:100".to_string()];
+        let warning = |n: i64| alert(&format!("w{n}"), TICKET_ALERT_KIND, n);
+        let notice = |n: i64| alert(&format!("n{n}"), "notice", n);
+
+        // A build that still kept warnings in ALERTS, with an open incident.
+        let old = OldVersion::open(&path);
+        old.push(&warning(1));
+        old.push(&notice(1));
+        old.put(CONFIG, &RedbStore::incident_key(77), "w1");
+        drop(old);
+
+        let s = RedbStore::open(&path).unwrap();
+        assert_eq!(ids(&s.scoped_alerts(&cached)), ["n1", "w1"]);
+        // The incident stays open, so it doesn't get a second warning.
+        s.push_ticket_alert(77, &warning(9)).unwrap();
+        assert!(s.get_alert("w9").is_none());
+        // New warnings on every path, then updates of a moved and a new one.
+        s.push_ticket_alert(78, &warning(2)).unwrap();
+        s.push_alert(&warning(3)).unwrap();
+        assert!(s.push_alert_deduped(&warning(4), "k", 60).unwrap());
+        assert!(!s.push_alert_deduped(&warning(5), "k", 60).unwrap());
+        s.push_alert(&notice(2)).unwrap();
+        s.mark_alert_read("w1", true).unwrap();
+        s.mark_alert_read("w2", true).unwrap();
+        s.mark_alert_read("w2", false).unwrap();
+        let unread = s.scoped_unread(&cached);
+        assert_eq!(ids(&unread), ["n1", "n2", "w2", "w3", "w4"]);
+        drop(s);
+
+        // After the rollback its list, count and bulk action get ordinary
+        // alerts only. A build like the first one could add a warning again.
+        let old = OldVersion::open(&path);
+        assert_eq!(ids(&old.listed(&cached)), ["n1", "n2"]);
+        assert_eq!(old.read_all(&cached), 2);
+        old.push(&notice(3));
+        old.push(&warning(6));
+        drop(old);
+
+        // Nothing got lost or acknowledged, and the added warning moved too.
+        let s = RedbStore::open(&path).unwrap();
+        let unread = s.scoped_unread(&cached);
+        assert_eq!(ids(&unread), ["n3", "w2", "w3", "w4", "w6"]);
+        assert!(s.get_alert("w1").unwrap().read);
+        let ordinary = |a: &Alert| a.kind != TICKET_ALERT_KIND;
+        assert_eq!(s.mark_scopes_read(&cached, ordinary).unwrap(), 1);
+        assert_eq!(s.mark_scopes_read(&cached, |_| true).unwrap(), 4);
+        assert!(s.scoped_unread(&cached).is_empty());
+        drop(s);
+        let old = OldVersion::open(&path);
+        assert_eq!(ids(&old.listed(&cached)), ["n1", "n2", "n3"]);
+        drop(old);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn ticket_warnings_move_unchanged_and_restarts_need_no_scan() {
+        let path = alert_db("alerts-move");
+        // `later` stands for a field this version doesn't know.
+        let row = |id: &str, kind: &str| {
+            format!(
+                r#"{{"id":"{id}","created_unix":1,"scope":"guild:100","severity":"warn","kind":"{kind}","title":"T","later":[1]}}"#
+            )
+        };
+        let w1 = row("w1", TICKET_ALERT_KIND);
+        let w2 = row("w2", TICKET_ALERT_KIND);
+        let n1 = row("n1", "notice");
+        // No version can load this one as an alert.
+        let broken = "{".to_string();
+        let old = OldVersion::open(&path);
+        for (table, id, raw) in [
+            (ALERTS, "w1", &w1),
+            (ALERTS, "w2", &w2),
+            // An identical copy is no conflict.
+            (TICKET_ALERTS, "w2", &w2),
+            (ALERTS, "n1", &n1),
+            (ALERTS, "broken", &broken),
+        ] {
+            old.put(table, id, raw);
+        }
+        drop(old);
+
+        // A start skips the scan while the stored number matches the rows.
+        let rows = |s: &RedbStore| s.config_pairs_in_table(ALERTS, "").len().to_string();
+        for _ in 0..2 {
+            let s = RedbStore::open(&path).unwrap();
+            for (id, raw) in [("w1", &w1), ("w2", &w2)] {
+                assert_eq!(s.get_str(TICKET_ALERTS, id).as_ref(), Some(raw));
+                assert!(s.get_str(ALERTS, id).is_none());
+            }
+            assert_eq!(s.get_str(ALERTS, "n1").as_ref(), Some(&n1));
+            assert_eq!(s.get_str(ALERTS, "broken").as_ref(), Some(&broken));
+            assert_eq!(rows(&s), "2");
+            assert_eq!(s.get_str(CONFIG, ALERTS_CHECKED_KEY), Some(rows(&s)));
+        }
+
+        // Each write keeps the number current.
+        let s = RedbStore::open(&path).unwrap();
+        s.push_alert(&alert("n2", "notice", 2)).unwrap();
+        let warning = alert("w3", TICKET_ALERT_KIND, 3);
+        s.push_ticket_alert(77, &warning).unwrap();
+        s.mark_alert_read("w3", true).unwrap();
+        assert_eq!(rows(&s), "3");
+        assert_eq!(s.get_str(CONFIG, ALERTS_CHECKED_KEY), Some(rows(&s)));
+        drop(s);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn conflicting_ticket_warning_keeps_the_store_closed_and_the_file_unchanged() {
+        let path = alert_db("alerts-conflict");
+        let scopes = ["guild:100".to_string()];
+        let mut other = alert("w2", TICKET_ALERT_KIND, 2);
+        let old = OldVersion::open(&path);
+        old.push(&alert("w1", TICKET_ALERT_KIND, 1));
+        old.push(&other);
+        other.read = true;
+        let json = serde_json::to_string(&other).unwrap();
+        old.put(TICKET_ALERTS, "w2", &json);
+        drop(old);
+
+        for _ in 0..2 {
+            assert!(RedbStore::open(&path).is_err());
+        }
+        // w1 has no conflict and comes first, but it wasn't moved on its own.
+        let old = OldVersion::open(&path);
+        assert_eq!(ids(&old.listed(&scopes)), ["w1", "w2"]);
+        old.push(&other);
+        drop(old);
+
+        // With the conflict resolved both move.
+        let s = RedbStore::open(&path).unwrap();
+        assert_eq!(ids(&s.scoped_alerts(&scopes)), ["w2", "w1"]);
+        assert!(s.get_str(ALERTS, "w1").is_none() && s.get_str(ALERTS, "w2").is_none());
+        drop(s);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn alert_id_stays_unique_across_both_tables() {
+        let ts = TempStore::new("alertid");
+        let s = &ts.store;
+        for kind in ["notice", TICKET_ALERT_KIND, "notice"] {
+            s.push_alert(&alert("a1", kind, 1)).unwrap();
+            assert_eq!(s.get_alert("a1").unwrap().kind, kind);
+            assert_eq!(s.list_alerts(10).len(), 1);
+        }
     }
 }

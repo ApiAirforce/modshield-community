@@ -3166,11 +3166,15 @@ fn can_view_ticket_alerts(
     if !verified.tickets {
         return false;
     }
+    team_can_view_tickets(st, session, guild) || verified_manager(st, session, guild, verified)
+}
+
+// Any role in the team of a server shows its ticket warnings.
+fn team_can_view_tickets(st: &AppState, session: &Session, guild: &str) -> bool {
     st.store
         .team_for_guild(guild)
         .and_then(|claim| st.store.member_role(&claim.team_id, &session.account_id))
         .is_some()
-        || verified_manager(st, session, guild, verified)
 }
 
 fn team_can_ack(st: &AppState, session: &Session, guild: &str) -> bool {
@@ -3346,12 +3350,13 @@ impl AlertAuthority {
 }
 
 // The linked Discord identities and the servers where only a live check can
-// settle the ticket access of this session. Both are empty if the bot can't
+// settle the ticket access this query needs. Both are empty if the bot can't
 // check at all.
 fn plan_alert_checks(
     st: &AppState,
     session: &Session,
     scopes: &[String],
+    query: AlertQuery,
 ) -> (Vec<String>, Vec<String>) {
     if scopes.is_empty() || st.bot_token.is_empty() {
         return Default::default();
@@ -3370,12 +3375,18 @@ fn plan_alert_checks(
     if users.is_empty() {
         return Default::default();
     }
+    // A count only reads. Where a team role already shows the warnings, an
+    // unclear right to acknowledge them must not leave the count open.
+    let team_suffices = |guild: &str| match query {
+        AlertQuery::Count => team_can_view_tickets(st, session, guild),
+        _ => team_can_ack(st, session, guild),
+    };
     let mut servers: Vec<_> = scopes
         .iter()
         .filter_map(|scope| {
             let guild = scope.strip_prefix("guild:")?;
             (session.manages(guild)
-                && !team_can_ack(st, session, guild)
+                && !team_suffices(guild)
                 && guild.parse::<u64>().is_ok_and(|id| id > 0))
             .then(|| guild.to_owned())
         })
@@ -3404,7 +3415,8 @@ async fn verify_and_refresh(
         return Err(deny(StatusCode::FORBIDDEN, "session changed"));
     }
     let scopes = alert_scopes_for_session(st, &current);
-    let (users, servers) = plan_alert_checks(st, &current, &select_scopes(&scopes, selected));
+    let (users, servers) =
+        plan_alert_checks(st, &current, &select_scopes(&scopes, selected), query);
     verified.pending = servers
         .into_iter()
         .filter(|guild| !verified.settles(guild, &users))
@@ -3429,7 +3441,7 @@ async fn verify_alert_servers(
     };
     // Plan the same reads for empty, read, unread and hidden histories.
     // Rotate only eligible servers. No alert row influences the schedule.
-    let (users, mut candidates) = plan_alert_checks(st, session, &scopes);
+    let (users, mut candidates) = plan_alert_checks(st, session, &scopes, query);
     if candidates.is_empty() {
         return verified;
     }
@@ -10896,9 +10908,10 @@ mod tests {
                     assert_eq!(inbox["alerts"][0]["can_retry_check"], true);
                 }
 
+                // A viewer still sees 100, which is all a count needs.
                 start_as_moderator(true);
                 let count = unread_count(&st, &client).await;
-                assert_eq!(count["verification_pending"], true, "{rows:?}");
+                assert_eq!(count["verification_pending"], !stays, "{rows:?}");
                 assert_eq!(count["unread"], rows.len(), "{rows:?}");
 
                 start_as_moderator(true);
@@ -10921,6 +10934,113 @@ mod tests {
                 assert_eq!(next["alerts"][0]["can_acknowledge"], true);
             }
         }
+        server.abort();
+        drop(st);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn viewer_count_is_complete_in_an_outage_while_acknowledging_stays_open() {
+        let (mut st, path) = test_dashboard_state();
+        seed_ops_team(&st, "100");
+        join_ops(&st.store, TeamRole::Viewer);
+        let reads = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen = reads.clone();
+        let outage = move |path: &str| {
+            seen.lock().unwrap().push(path.to_string());
+            StatusCode::SERVICE_UNAVAILABLE
+        };
+        let lost = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let server = start_alert_discord(&mut st, &["100"], &lost, outage).await;
+        push_warning(&st, "w100", "100", 1);
+        let client = ticket_client(&[]);
+        let selected = ticket_client(&[("guild", "100")]);
+        let scoped = ticket_client(&[("scope", "guild:100")]);
+
+        // The team role alone shows the warning. Only the right to acknowledge
+        // it is unclear, and a count doesn't need that.
+        let count = unread_count(&st, &client).await;
+        assert_eq!(count["unread"], 1);
+        assert_eq!(count["verification_pending"], false);
+        assert!(reads.lock().unwrap().is_empty());
+
+        // Whatever offers or does an acknowledgement still asks Discord.
+        let assert_asked = || {
+            let paths = std::mem::take(&mut *reads.lock().unwrap());
+            assert_eq!(paths, ["/guilds/100"]);
+        };
+        for query in [&client, &selected] {
+            let inbox = inbox_page(&st, query).await;
+            assert_asked();
+            assert_eq!(inbox["verification_pending"], true, "{query:?}");
+            assert_eq!(alert_ids(&inbox), ["w100"], "{query:?}");
+            assert_eq!(inbox["alerts"][0]["can_acknowledge"], false);
+            assert_eq!(inbox["alerts"][0]["can_retry_check"], true);
+        }
+        let bulk = read_all(&st, &client).await;
+        assert_asked();
+        assert_eq!(bulk["incomplete"], true);
+        assert_eq!(bulk["marked"], 0);
+        let (status, _) = read_one(&st, "w100", &scoped).await;
+        assert_asked();
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(!is_read(&st, "w100"));
+        server.abort();
+        drop(st);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn count_follows_a_viewer_role_changed_during_another_check() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (mut st, path) = test_dashboard_state();
+        seed_ops_team(&st, "100");
+        join_ops(&st.store, TeamRole::Viewer);
+        let joins = Arc::new(AtomicBool::new(false));
+        let reads = Arc::new(Mutex::new(Vec::<String>::new()));
+        let (joining, seen, store) = (joins.clone(), reads.clone(), st.store.clone());
+        // The viewer role on 100 ends, or begins if `joins` is set, while
+        // Discord is asked about 101. A check of 100 itself never finishes.
+        let change = move |path: &str| {
+            seen.lock().unwrap().push(path.to_string());
+            if path == "/guilds/100" {
+                return StatusCode::SERVICE_UNAVAILABLE;
+            }
+            if path == "/guilds/101" {
+                if joining.load(Ordering::SeqCst) {
+                    join_ops(&store, TeamRole::Viewer);
+                } else {
+                    store.remove_member("ops", "a").unwrap();
+                }
+            }
+            StatusCode::OK
+        };
+        let lost = Arc::new(AtomicBool::new(false));
+        let server = start_alert_discord(&mut st, &["100", "101"], &lost, change).await;
+        push_warning(&st, "w100", "100", 2);
+        push_warning(&st, "w101", "101", 1);
+        let client = ticket_client(&[]);
+
+        // The viewer's count skipped 100. Without the role it is unchecked.
+        let count = unread_count(&st, &client).await;
+        assert_eq!(count["verification_pending"], true);
+        assert_eq!(count["unread"], 1);
+        let asked = std::mem::take(&mut *reads.lock().unwrap());
+        assert_eq!(asked, ["/guilds/101", "/guilds/101/members/73"]);
+
+        // The new role shows 100 although Discord gave no answer about it.
+        joins.store(true, Ordering::SeqCst);
+        let count = unread_count(&st, &client).await;
+        assert_eq!(count["verification_pending"], false);
+        assert_eq!(count["unread"], 2);
+        let asked = std::mem::take(&mut *reads.lock().unwrap());
+        assert!(asked.contains(&"/guilds/100".to_string()), "{asked:?}");
+
+        // It doesn't allow acknowledging, so that check of 100 stays open.
+        let bulk = read_all(&st, &client).await;
+        assert_eq!(bulk["incomplete"], true);
+        assert_eq!(bulk["marked"], 1);
+        assert!(is_read(&st, "w101") && !is_read(&st, "w100"));
         server.abort();
         drop(st);
         std::fs::remove_file(path).unwrap();

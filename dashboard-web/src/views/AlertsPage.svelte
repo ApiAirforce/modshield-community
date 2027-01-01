@@ -60,6 +60,8 @@
   const optIn = { cursor_version: "2", ticket_alerts: "1" };
   let err = $state<string | null>(null);
   let seq = 0;
+  // Whether the last loaded list had the version marker, which also confirms the server filter.
+  let listMarked = false;
 
   async function load(history: string[] = cursors, server = guild, keepOrder = false, partial = false) {
     const my = ++seq;
@@ -94,13 +96,28 @@
       err = r.body.error || "Failed to load alerts";
       return;
     }
+    const marked = r.body.verification_version === 1;
+    // Older servers may ignore the filter or a cursor of the current server, so this answer can
+    // be the wrong list. Load the plain overview instead, which never gets here a second time.
+    if (!marked && (server || (listMarked && history.length && !r.body.page_reset))) {
+      alerts = [];
+      guilds = [];
+      guild = "";
+      cursors = [];
+      nextCursor = "";
+      await load([], "", false, partial);
+      return;
+    }
+    listMarked = marked;
     verificationStart = r.body.verification_start;
     cursors = r.body.page_reset ? [] : history;
-    guilds = [...new Set((r.body.scopes ?? []).filter(s => s.startsWith("guild:")).map(s => s.slice(6)))];
+    guilds = marked
+      ? [...new Set((r.body.scopes ?? []).filter(s => s.startsWith("guild:")).map(s => s.slice(6)))]
+      : [];
     nextCursor = r.body.next_cursor ?? "";
     // Older servers omit the flag or send false for unfinished checks too. Only the version
     // marker makes an explicit false reliable.
-    verificationPending = r.body.verification_version !== 1 || r.body.verification_pending !== false;
+    verificationPending = !marked || r.body.verification_pending !== false;
     alerts = r.body.alerts;
     canMarkAll = !guild && (r.body.can_mark_all ?? (alerts.length >= pageSize || alerts.some(canMark)));
   }
@@ -118,9 +135,9 @@
     loading = true;
     err = null;
     const params = new URLSearchParams(optIn);
-    // The server confirms a protected warning only for its exact scope.
-    if (alert) params.set("scope", alert.scope);
-    else if (verificationStart !== undefined) params.set("start", String(verificationStart));
+    // The server confirms a protected warning only for its exact scope. Other alerts need none.
+    if (alert?.kind === "ticket_category_unconfirmed") params.set("scope", alert.scope);
+    if (!alert && verificationStart !== undefined) params.set("start", String(verificationStart));
     const path = alert
       ? `/api/alerts/${encodeURIComponent(alert.id)}/read`
       : "/api/alerts/read-all";
