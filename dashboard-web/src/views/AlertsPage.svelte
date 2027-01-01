@@ -80,6 +80,8 @@
     }>("/api/alerts?" + params.toString());
     if (my !== seq) return;
     loading = false;
+    // The select already shows the chosen server, so keep it after an error too.
+    guild = server;
     if (!r.ok) {
       alerts = [];
       canMarkAll = false;
@@ -91,7 +93,6 @@
     }
     verificationStart = r.body.verification_start;
     cursors = r.body.page_reset ? [] : history;
-    guild = server;
     guilds = [...new Set((r.body.scopes ?? []).filter(s => s.startsWith("guild:")).map(s => s.slice(6)))];
     nextCursor = r.body.next_cursor ?? "";
     verificationPending = r.body.verification_pending ?? false;
@@ -111,11 +112,13 @@
     const my = ++seq;
     loading = true;
     err = null;
-    const order = verificationStart === undefined ? "" : "?start=" + verificationStart;
+    // Only v2 requests may confirm protected ticket warnings.
+    const params = new URLSearchParams({ cursor_version: "2" });
+    if (id === undefined && verificationStart !== undefined) params.set("start", String(verificationStart));
     const path = id === undefined
-      ? "/api/alerts/read-all" + order
+      ? "/api/alerts/read-all"
       : `/api/alerts/${encodeURIComponent(id)}/read`;
-    const result = await api<{ incomplete?: boolean }>(path, { method: "POST" });
+    const result = await api<{ incomplete?: boolean }>(path + "?" + params.toString(), { method: "POST" });
     if (my !== seq) return;
     if (!result.ok) {
       loading = false;

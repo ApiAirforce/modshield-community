@@ -42,6 +42,8 @@ const metricDays = [];
 const calls = [];
 const errors = [];
 let loggedIn = false;
+// Paths that answer 503 once.
+const outage = new Set();
 let saved;
 const assets = new Map();
 
@@ -49,8 +51,13 @@ let olderUnread = false;
 let partialOrder;
 let paginated = false;
 let managerVerified = false;
-// Query parameters of every alert list request.
+// Query parameters of every alert list, counter and confirmation request.
 const alertQueries = [];
+const countQueries = [];
+const alertPosts = [];
+// State of the "sparse" list: a Discord check is still open, the team role grants read access.
+let openChecks = false;
+let teamRole = false;
 // Six servers with an open ticket warning each, so that start positions 4 and 5 exist.
 const rotatingServers = ["100", "101", "102", "103", "999123", "999124"];
 const markedServers = new Set();
@@ -65,6 +72,7 @@ async function respond(route) {
   const url = new URL(request.url());
   if (url.origin !== origin) return route.abort();
   const path = url.pathname;
+  if (outage.delete(path)) return route.fulfill({status:503, json:{error:"unavailable"}});
   if (!path.startsWith("/api/")) {
     const file = resolve(root, "." + (request.resourceType() === "document" ? "/index.html" : path));
     assert.ok(file.startsWith(root + sep));
@@ -87,11 +95,24 @@ async function respond(route) {
     user.name = request.postDataJSON().display_name;
     return send({});
   }
-  if (path === "/api/alerts/unread-count") return send({unread:2});
-  if (path === "/api/alerts") {
-    alertQueries.push(Object.fromEntries(url.searchParams));
-    // Without this opt-in the server keeps old dashboards on the old cursors.
-    if (url.searchParams.get("cursor_version") !== "2") errors.push("GET /api/alerts without cursor_version=2");
+  if (/^\/api\/alerts(\/|$)/.test(path)) {
+    const query = Object.fromEntries(url.searchParams);
+    // Without this opt-in the server hides protected warnings and keeps the old cursors.
+    if (query.cursor_version !== "2") errors.push(request.method() + " " + path + " without cursor_version=2");
+    if (request.method() === "POST") alertPosts.push({path, ...query});
+    else (path === "/api/alerts" ? alertQueries : countQueries).push(query);
+  }
+  if (path === "/api/alerts/unread-count") {
+    return send(paginated === "sparse"
+      ? {unread:teamRole ? 1 : 0, verification_pending:openChecks}
+      : {unread:2, verification_pending:false});
+  }
+  if (path === "/api/alerts" && paginated === "sparse") {
+    // The pending state comes from the open check alone, even without a visible warning.
+    const scope = "guild:999123";
+    return send({alerts:teamRole ? [{...protectedAlert, scope, read:false, can_acknowledge:false, can_retry_check:openChecks}] : [],
+      scopes:[scope], page_reset:false, verification_pending:openChecks, verification_start:0,
+      has_more:false, next_cursor:null, can_mark_all:false});
   }
   if (path === "/api/alerts" && paginated === "rotating") {
     // Every fresh list starts its access checks at the next position. A v2 cursor carries
@@ -117,7 +138,7 @@ async function respond(route) {
     const more = rows.length > offset + 100;
     const end = alerts.at(-1);
     return send({alerts, scopes:rotatingServers.map(id => "guild:" + id), page_reset:!!after && !cursor,
-      verification_pending:rows.some(a => a.can_retry_check), verification_start:start, has_more:more,
+      verification_pending:servers.some((_, i) => i !== start), verification_start:start, has_more:more,
       next_cursor:more ? `v2:${start}:visible:${end.created_unix}:${end.id}` : null,
       can_mark_all:rows.some(a => !a.read && a.can_acknowledge)});
   }
@@ -127,7 +148,7 @@ async function respond(route) {
     const scope = "guild:999123";
     const teamViewer = paginated === "team";
     const granted = !teamViewer && scoped && managerVerified;
-    const pending = teamViewer ? protectedAlert.can_retry_check : scoped && !granted;
+    const pending = teamViewer ? protectedAlert.can_retry_check : !granted;
     const rows = Array.from({length:paginated === "paging" ? 101 : 100}, (_,i) => ({
       ...ordinaryAlert, scope, id:"notice-" + i, created_unix:1333 - i,
       read:true, can_acknowledge:false, can_retry_check:false,
@@ -151,6 +172,11 @@ async function respond(route) {
   }
   if (path === "/api/alerts") return send({alerts:[protectedAlert, ordinaryAlert], verification_start:3, can_mark_all:olderUnread || !ordinaryAlert.read || protectedAlert.can_acknowledge});
   if (path === "/api/alerts/ticket/read" && request.method() === "POST") {
+    if (paginated === "sparse") {
+      // An invisible alert answers like a missing one. 503 needs read access and an open check.
+      if (!teamRole) return send({error:"Alert not found"}, 404);
+      if (openChecks) return send({error:"Discord access check is still pending"}, 503);
+    }
     if (protectedAlert.can_retry_check) {
       protectedAlert.read = true;
       protectedAlert.can_retry_check = false;
@@ -351,6 +377,7 @@ try {
   const pending = page.getByRole("button",{name:"Mark read", exact:true});
   await pending.first().click();
   await page.getByText("You cannot acknowledge this alert",{exact:true}).waitFor();
+  assert.deepEqual(alertPosts.at(-1), {path:"/api/alerts/ticket/read", cursor_version:"2"});
   assert.equal(await pending.count(), 2);
   // A refresh after the server refused a stale permission removes only the
   // protected control. The ordinary notification can still be marked read.
@@ -373,6 +400,7 @@ try {
   });
   assert.equal(olderUnread,false);
   assert.equal(partialOrder,"3");
+  assert.deepEqual(alertPosts.at(-1), {path:"/api/alerts/read-all", cursor_version:"2", start:"3"});
   const incompleteNotice = page.getByText(/Alerts there may still be unread/);
   await incompleteNotice.waitFor();
   // The reload after a partial update keeps the start position of that update.
@@ -393,7 +421,8 @@ try {
   assert.equal(await page.getByText("Notice",{exact:true}).count(),100);
   assert.equal(await warningTitle.count(),0);
   assert.equal(await nextAlerts.count(),0);
-  assert.equal(await page.getByText(/Select a server to check it separately/).count(),0);
+  // The open check is reported in the overview too, although no warning is visible.
+  await page.getByText(/Select a server to check it separately/).waitFor();
   await serverFilter.selectOption("999123");
   await pendingAccess.waitFor();
   assert.equal(await warningTitle.count(),0);
@@ -474,6 +503,21 @@ try {
   assert.equal(await incompleteNotice.count(),0);
   assert.equal(await markAll.isDisabled(),true);
 
+  // When loading the chosen server fails, the select, the next Refresh and Mark all read
+  // must agree on that server. Otherwise the button would cover every server again.
+  assert.deepEqual(await alertQuery(() => serverFilter.selectOption("")), freshList);
+  await page.getByText(/Select a server to check it separately/).waitFor();
+  assert.equal(await markAll.isEnabled(),true);
+  outage.add("/api/alerts");
+  await serverFilter.selectOption("999123");
+  await page.getByText("unavailable",{exact:true}).waitFor();
+  assert.equal(await serverFilter.inputValue(),"999123");
+  assert.equal(await markAll.isDisabled(),true);
+  assert.deepEqual(await alertQuery(() => refreshAlerts.click()), {...freshList, guild:"999123"});
+  await verifiedWarning.waitFor();
+  assert.equal(await serverFilter.inputValue(),"999123");
+  assert.equal(await markAll.isDisabled(),true);
+
   // A team viewer sees an older warning on both lists, but the action
   // must still verify the current permission before marking it read.
   paginated = "team";
@@ -505,8 +549,51 @@ try {
   await retryCheck.waitFor({state:"detached"});
   await pendingAccess.waitFor({state:"detached"});
   assert.equal(protectedAlert.read,true);
-  paginated = false;
   await page.setViewportSize(priorViewport);
+
+  // An open check without any visible warning must not look like an empty inbox, neither in
+  // the overview nor for the selected server. The counter says that it is incomplete.
+  const dashboardNav = page.getByRole("navigation",{name:"Dashboard"});
+  const countIncomplete = dashboardNav.getByLabel("Alert count incomplete",{exact:true});
+  const emptyInbox = page.getByText("No alerts yet",{exact:true});
+  paginated = "sparse";
+  openChecks = true;
+  await page.goto(origin + "/alerts");
+  await page.getByText(/Select a server to check it separately/).waitFor();
+  assert.equal(await emptyInbox.count(),0);
+  await countIncomplete.waitFor({state:"attached"});
+  assert.equal(await countIncomplete.evaluate(el => el.closest("a")?.getAttribute("href")), "/alerts");
+  assert.deepEqual(countQueries.at(-1), {cursor_version:"2"});
+  await serverFilter.selectOption("999123");
+  await pendingAccess.waitFor();
+  assert.equal(await emptyInbox.count(),0);
+  // Once the check is done, the same empty list really is empty.
+  openChecks = false;
+  await refreshAlerts.click();
+  await emptyInbox.waitFor();
+  assert.equal(await pendingAccess.count(),0);
+
+  // The team role shows the warning while the check is open, so the confirmation can be
+  // repeated. After the role is removed the stale entry answers like a missing one.
+  teamRole = true;
+  openChecks = true;
+  await refreshAlerts.click();
+  await retryCheck.click();
+  await page.getByText("Discord access check is still pending",{exact:true}).waitFor();
+  assert.equal(await retryCheck.count(),1);
+  teamRole = false;
+  openChecks = false;
+  await retryCheck.click();
+  await page.getByText("Alert not found",{exact:true}).waitFor();
+  await refreshAlerts.click();
+  await emptyInbox.waitFor();
+  assert.equal(await warningTitle.count(),0);
+
+  // A complete count shows its number without the incomplete status.
+  paginated = false;
+  await page.goto(origin + "/alerts");
+  await dashboardNav.locator('a[href="/alerts"]').getByText("2",{exact:true}).waitFor();
+  assert.equal(await countIncomplete.count(),0);
   await nav("Servers");
   await heading("Servers");
   await width("servers");

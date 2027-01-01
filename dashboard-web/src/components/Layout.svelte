@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount, type Snippet } from "svelte";
+  import type { Snippet } from "svelte";
   import { Bell, LogOut, Search, ShieldCheck } from "@lucide/svelte";
   import { Button } from "@/components/ui";
   import { api } from "@/lib/api";
@@ -16,19 +16,45 @@
     { href: "/alerts", name: "Alerts" }, { href: "/account", name: "Account" },
     ...(me?.user.is_operator ? [{ href: "/admin", name: "Admin" }] : []),
   ]);
+  const account = $derived(me?.user.id);
   let unread = $state(0);
+  // Why the count is not final. Empty once the server has confirmed it.
+  let countIssue = $state("");
   let searching = $state(false);
   let trigger = $state<HTMLButtonElement>();
   let busy = $state(false);
 
-  async function loadUnread() {
-    const r = await api<{ unread?: number }>("/api/alerts/unread-count");
-    if (r.ok) unread = Number(r.body.unread) || 0;
-  }
-  onMount(() => {
+  // One poll per account. Switching accounts clears the count and drops answers
+  // still on their way for the previous account.
+  $effect(() => {
+    unread = 0;
+    countIssue = "";
+    if (!account) return;
+    let active = true;
+    let sent = 0;
+    let shown = 0;
+    async function loadUnread() {
+      const turn = ++sent;
+      const r = await api<{ unread?: number; verification_pending?: boolean }>("/api/alerts/unread-count?cursor_version=2");
+      // A slow answer must not replace a newer one.
+      if (!active || turn < shown) return;
+      shown = turn;
+      if (!r.ok || typeof r.body.unread !== "number") {
+        unread = 0;
+        countIssue = "The alert count could not be loaded. It will be checked again automatically.";
+        return;
+      }
+      unread = r.body.unread;
+      countIssue = r.body.verification_pending
+        ? "There may be more unread alerts. Discord access could not be verified for every server. Open Alerts to check again."
+        : "";
+    }
     void loadUnread();
     const timer = window.setInterval(loadUnread, 60000);
-    return () => clearInterval(timer);
+    return () => {
+      active = false;
+      clearInterval(timer);
+    };
   });
 
   async function endSession(impersonating: boolean) {
@@ -74,12 +100,16 @@
         </a>
         <nav class="order-last flex w-full max-w-full items-center gap-0.5 overflow-x-auto lg:order-none lg:mr-auto lg:w-auto" aria-label="Dashboard">
           {#each links as link}
+            {@const issue = link.name === "Alerts" ? countIssue : ""}
             <a href={link.href} aria-current={selected(link.href) ? "page" : undefined}
+              aria-label={issue ? "Alert count incomplete" : undefined} title={issue || undefined}
               class={cn("flex shrink-0 items-center gap-1.5 rounded-md px-2 py-1.5 text-sm sm:px-3",
                 selected(link.href) ? "bg-secondary text-foreground" : "text-muted-foreground hover:bg-secondary hover:text-foreground")}>
               {#if link.name === "Alerts"}<Bell class="hidden size-3.5 sm:block" />{/if}
               {link.name}
-              {#if link.name === "Alerts" && unread}
+              {#if issue}
+                <span class="rounded-full border border-dashed border-current px-1.5 text-[11px] font-semibold text-foreground">{unread ? `${Math.min(unread, 99)}+` : "…"}</span>
+              {:else if link.name === "Alerts" && unread}
                 <span class="rounded-full bg-primary px-1.5 text-[11px] font-semibold text-primary-foreground">{unread > 99 ? "99+" : unread}</span>
               {/if}
             </a>
