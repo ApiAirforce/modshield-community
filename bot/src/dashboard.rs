@@ -3049,9 +3049,22 @@ async fn list_alerts(
             item
         })
         .collect();
-    Ok(Json(
-        json!({ "alerts": alerts, "scopes": scopes, "can_mark_all": can_mark_all, "has_more": has_more, "next_cursor": next_cursor, "page_reset": page_reset, "verification_start": verified.start, "verification_pending": verification_pending }),
-    ))
+    let mut body = json!({
+        "alerts": alerts,
+        "scopes": scopes,
+        "can_mark_all": can_mark_all,
+        "has_more": has_more,
+        "next_cursor": next_cursor,
+        "page_reset": page_reset,
+        "verification_start": verified.start,
+        "verification_pending": verification_pending,
+    });
+    // Older servers send verification_pending=false even for an unfinished
+    // check. Only with this marker does false mean that it is complete.
+    if takes_ticket_alerts(&q) {
+        body["verification_version"] = json!(1);
+    }
+    Ok(Json(body))
 }
 
 async fn alerts_unread_count(
@@ -10345,6 +10358,8 @@ mod tests {
                 let page = inbox_page(&st, query).await;
                 assert_eq!(alert_ids(&page), ["n2", "n1"], "{query:?}");
                 assert_eq!(page["has_more"], false, "{query:?}");
+                // Absent, not null. Nothing was checked for this client.
+                assert!(page.get("verification_version").is_none(), "{query:?}");
             }
             let count = unread_count(&st, client).await;
             assert_eq!(count["unread"], 2, "{client:?}");
@@ -10375,6 +10390,8 @@ mod tests {
         // The same session with both, single and bulk.
         let inbox = inbox_page(&st, &ticket_client(&[])).await;
         assert_eq!(alert_ids(&inbox), ["w3", "n2"]);
+        assert_eq!(inbox["verification_version"], 1);
+        assert_eq!(inbox["verification_pending"], false);
         let count = unread_count(&st, &ticket_client(&[])).await;
         assert_eq!(count["unread"], 3);
         let scoped = ticket_client(&[("scope", "guild:100")]);
@@ -10426,6 +10443,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(alert_ids(&first), ["n6", "n5"]);
         assert_eq!(first["has_more"], true);
+        assert!(first.get("verification_version").is_none());
         let cursor = first["next_cursor"].as_str().unwrap();
         assert!(cursor.starts_with("v2:"), "{cursor}");
 
@@ -10512,6 +10530,14 @@ mod tests {
             let [inbox, selected, count, bulk] = result;
             for answer in [inbox, selected, count] {
                 assert_eq!(answer["verification_pending"], pending, "{answer}");
+            }
+            // Only the list names its version, whether or not checks are open.
+            // ac2d80c9 sends `verification_pending: false` for open ones too.
+            for list in [inbox, selected] {
+                assert_eq!(list["verification_version"], 1, "{list}");
+            }
+            for other in [count, bulk] {
+                assert!(other.get("verification_version").is_none(), "{other}");
             }
             assert_eq!(inbox["alerts"], json!([]));
             assert_eq!(selected["alerts"], json!([]));

@@ -76,6 +76,7 @@
       scopes?: string[];
       next_cursor?: string | null;
       verification_pending?: boolean;
+      verification_version?: number;
       page_reset?: boolean;
       verification_start?: number;
     }>("/api/alerts?" + params.toString());
@@ -97,8 +98,9 @@
     cursors = r.body.page_reset ? [] : history;
     guilds = [...new Set((r.body.scopes ?? []).filter(s => s.startsWith("guild:")).map(s => s.slice(6)))];
     nextCursor = r.body.next_cursor ?? "";
-    // Only an explicit false confirms a complete list, an older server omits the field.
-    verificationPending = r.body.verification_pending !== false;
+    // Older servers omit the flag or send false for unfinished checks too. Only the version
+    // marker makes an explicit false reliable.
+    verificationPending = r.body.verification_version !== 1 || r.body.verification_pending !== false;
     alerts = r.body.alerts;
     canMarkAll = !guild && (r.body.can_mark_all ?? (alerts.length >= pageSize || alerts.some(canMark)));
   }

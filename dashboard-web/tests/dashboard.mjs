@@ -62,6 +62,8 @@ let openChecks = false;
 let teamRole = false;
 // Number of unread alerts on an older server after a rollback, undefined for the current server.
 let oldUnread;
+// Additional fields in the alert list of that older server.
+let oldListFields = {};
 // Six servers with an open ticket warning each, so that start positions 4 and 5 exist.
 const rotatingServers = ["100", "101", "102", "103", "999123", "999124"];
 const markedServers = new Set();
@@ -108,12 +110,12 @@ async function respond(route) {
     if (request.method() === "POST") alertPosts.push({path, ...query});
     else (path === "/api/alerts" ? alertQueries : countQueries).push(query);
   }
-  // The older server sends neither verification_pending nor the other newer fields.
+  // The older server never sends verification_version, and its counter has no pending flag.
   if (oldUnread !== undefined && path === "/api/alerts/unread-count") return send({unread:oldUnread});
   if (oldUnread !== undefined && path === "/api/alerts") {
     return send({alerts:Array.from({length:oldUnread}, (_,i) => ({
       ...ordinaryAlert, id:"old-" + i, read:false, can_acknowledge:undefined,
-    }))});
+    })), ...oldListFields});
   }
   if (path === "/api/alerts/unread-count") {
     return send(paginated === "sparse"
@@ -124,7 +126,7 @@ async function respond(route) {
     // The pending state comes from the open check alone, even without a visible warning.
     const scope = "guild:999123";
     return send({alerts:teamRole ? [{...protectedAlert, scope, read:false, can_acknowledge:false, can_retry_check:openChecks}] : [],
-      scopes:[scope], page_reset:false, verification_pending:openChecks, verification_start:0,
+      scopes:[scope], page_reset:false, verification_version:1, verification_pending:openChecks, verification_start:0,
       has_more:false, next_cursor:null, can_mark_all:false});
   }
   if (path === "/api/alerts" && paginated === "rotating") {
@@ -151,7 +153,7 @@ async function respond(route) {
     const more = rows.length > offset + 100;
     const end = alerts.at(-1);
     return send({alerts, scopes:rotatingServers.map(id => "guild:" + id), page_reset:!!after && !cursor,
-      verification_pending:servers.some((_, i) => i !== start), verification_start:start, has_more:more,
+      verification_version:1, verification_pending:servers.some((_, i) => i !== start), verification_start:start, has_more:more,
       next_cursor:more ? `v2:${start}:visible:${end.created_unix}:${end.id}` : null,
       can_mark_all:rows.some(a => !a.read && a.can_acknowledge)});
   }
@@ -180,10 +182,10 @@ async function respond(route) {
     const more = rows.length > start + 100;
     const end = alerts.at(-1);
     return send({alerts, scopes:["guild:100",scope], page_reset:reset,
-      verification_pending:pending, verification_start:0, has_more:more,
+      verification_version:1, verification_pending:pending, verification_start:0, has_more:more,
       next_cursor:more ? prefix + end.created_unix + ":" + end.id : null, can_mark_all:false});
   }
-  if (path === "/api/alerts") return send({alerts:[protectedAlert, ordinaryAlert], verification_pending:false, verification_start:3, can_mark_all:olderUnread || !ordinaryAlert.read || protectedAlert.can_acknowledge});
+  if (path === "/api/alerts") return send({alerts:[protectedAlert, ordinaryAlert], verification_version:1, verification_pending:false, verification_start:3, can_mark_all:olderUnread || !ordinaryAlert.read || protectedAlert.can_acknowledge});
   if (path === "/api/alerts/notice/read" && request.method() === "POST") {
     ordinaryAlert.read = true;
     return send({ok:true});
@@ -637,13 +639,23 @@ try {
   await dashboardNav.getByRole("link",{name:/^Alerts\s*3\+$/}).waitFor();
   await alertsDescription("Alert count incomplete");
 
+  // The real list of ac2d80c9 sends false even when a check is unfinished. Without the version
+  // marker that is no confirmation either.
+  oldUnread = 0;
+  oldListFields = {verification_pending:false};
+  await page.goto(origin + "/alerts");
+  await overviewPending.waitFor();
+  assert.equal(await emptyInbox.count(),0);
+  await dashboardNav.getByRole("link",{name:/^Alerts\s*…$/}).waitFor();
+  await alertsDescription("Alert count incomplete");
+
   // The current server confirms an empty list explicitly. An answer without a list is an error.
   oldUnread = undefined;
   await page.goto(origin + "/alerts");
   await emptyInbox.waitFor();
   assert.equal(await overviewPending.count(),0);
   await page.route(url => url.pathname === "/api/alerts",
-    route => route.fulfill({json:{verification_pending:false}}), {times:1});
+    route => route.fulfill({json:{verification_version:1, verification_pending:false}}), {times:1});
   await refreshAlerts.click();
   await page.getByText("Failed to load alerts",{exact:true}).waitFor();
   assert.equal(await emptyInbox.count(),0);
