@@ -2908,10 +2908,18 @@ async fn list_alerts(
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(50)
         .clamp(1, 200);
-    let offset = q
-        .get("offset")
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(0);
+    // Sort by created_unix descending, then ID ascending. A boundary is
+    // valid even if the previous page's last row is no longer visible.
+    let after = q
+        .get("after")
+        .filter(|v| !v.is_empty())
+        .map(|cursor| {
+            cursor
+                .split_once(':')
+                .and_then(|(time, id)| Some((time.parse::<i64>().ok()?, id)))
+                .ok_or_else(|| deny(StatusCode::BAD_REQUEST, "invalid alert cursor"))
+        })
+        .transpose()?;
     // A selected server gets a separate verification budget, even if it is
     // beyond the deadline of the multi-server lookup. Only existing scopes
     // are eligible, and a filter never grants access.
@@ -2921,7 +2929,20 @@ async fn list_alerts(
         candidates.retain(|scope| scope == selected);
     }
     let alerts = st.store.scoped_alerts(&candidates);
-    let verified = live_alert_managers(&st, &s, pending_ticket_scopes(&alerts)).await;
+    // Check exactly the bulk endpoint's unread candidates first. Read
+    // history may use spare slots, never jump ahead of an unread server.
+    let unread: std::collections::BTreeSet<_> = alerts
+        .iter()
+        .filter(|a| !a.read && a.kind == "ticket_category_unconfirmed")
+        .map(|a| a.scope.clone())
+        .collect();
+    let all = pending_ticket_scopes(&alerts);
+    let order = unread
+        .iter()
+        .chain(all.difference(&unread))
+        .cloned()
+        .collect();
+    let verified = verify_alert_servers(&st, &s, order).await;
     let current = require_session(&st, &headers)?;
     if current.account_id != s.account_id {
         return Err(deny(StatusCode::FORBIDDEN, "session changed"));
@@ -2932,11 +2953,30 @@ async fn list_alerts(
         && alerts
             .iter()
             .any(|a| !a.read && can_ack_alert(&st, &current, a, &verified));
-    let has_more = alerts.len() > offset.saturating_add(limit);
-    let alerts: Vec<_> = alerts
+    // Only independently visible alerts may reveal pending access checks.
+    let verification_pending = alerts.iter().any(|a| {
+        a.kind == "ticket_category_unconfirmed"
+            && a.scope
+                .strip_prefix("guild:")
+                .is_some_and(|id| verified.pending.contains(id))
+    });
+    let mut page: Vec<_> = alerts
         .into_iter()
-        .skip(offset)
-        .take(limit)
+        .filter(|a| {
+            after.is_none_or(|(time, id)| {
+                a.created_unix < time || (a.created_unix == time && a.id.as_str() > id)
+            })
+        })
+        .take(limit + 1)
+        .collect();
+    let has_more = page.len() > limit;
+    page.truncate(limit);
+    let next_cursor = page
+        .last()
+        .filter(|_| has_more)
+        .map(|a| format!("{}:{}", a.created_unix, a.id));
+    let alerts: Vec<_> = page
+        .into_iter()
         .map(|alert| {
             let allowed = !alert.read && can_ack_alert(&st, &current, &alert, &verified);
             let retry = !allowed
@@ -2953,7 +2993,7 @@ async fn list_alerts(
         })
         .collect();
     Ok(Json(
-        json!({ "alerts": alerts, "scopes": scopes, "can_mark_all": can_mark_all, "has_more": has_more, "verification_pending": !verified.pending.is_empty() }),
+        json!({ "alerts": alerts, "scopes": scopes, "can_mark_all": can_mark_all, "has_more": has_more, "next_cursor": next_cursor, "verification_pending": verification_pending }),
     ))
 }
 
@@ -3076,6 +3116,14 @@ async fn live_alert_managers(
     st: &AppState,
     session: &Session,
     scopes: std::collections::BTreeSet<String>,
+) -> AlertAuthority {
+    verify_alert_servers(st, session, scopes.into_iter().collect()).await
+}
+
+async fn verify_alert_servers(
+    st: &AppState,
+    session: &Session,
+    scopes: Vec<String>,
 ) -> AlertAuthority {
     use futures_util::{stream, StreamExt};
     let mut verified = AlertAuthority::default();
@@ -9422,25 +9470,46 @@ mod tests {
             st.store.push_alert(&item).unwrap();
         }
         st.store.remove_member("ops", "a").unwrap();
-        let page = |offset: &str| {
+        let page = |cursor: &str| {
             list_alerts(
                 State(st.clone()),
                 slow_headers.clone(),
                 Query(HashMap::from([
                     ("guild".into(), "999123".into()),
-                    ("offset".into(), offset.to_owned()),
+                    ("after".into(), cursor.to_owned()),
                     ("limit".into(), "100".into()),
                 ])),
             )
         };
-        let latest = page("0").await.unwrap().0;
+        let latest = page("").await.unwrap().0;
         assert_eq!(latest["has_more"], true);
         assert_eq!(latest["alerts"].as_array().unwrap().len(), 100);
-        let older = page("100").await.unwrap().0;
+        let older = page(latest["next_cursor"].as_str().unwrap())
+            .await
+            .unwrap()
+            .0;
         assert_eq!(older["has_more"], false);
         assert_eq!(older["alerts"][1]["id"], "shared");
         assert_eq!(older["alerts"][1]["can_acknowledge"], true);
         assert_eq!(older["can_mark_all"], false);
+        // Old read-only warnings on stalled servers cannot use the budget
+        // ahead of a healthy unread warning or leak the hidden servers.
+        for id in 100..108 {
+            st.store
+                .mark_alert_read(&format!("slow-{id}"), true)
+                .unwrap();
+        }
+        let priority = list_alerts(
+            State(st.clone()),
+            slow_headers.clone(),
+            Query(HashMap::new()),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(priority["can_mark_all"], true);
+        assert_eq!(priority["verification_pending"], false);
+        st.store.mark_alert_read("slow-100", false).unwrap();
         let scoped = alert_mark_read(State(st.clone()), slow_headers, Path("shared".into()))
             .await
             .unwrap()
@@ -9468,13 +9537,37 @@ mod tests {
         // session, timeout or lost membership cannot expose even a read alert.
         let count = || alerts_unread_count(State(st.clone()), headers_for_test.clone());
         assert_eq!(count().await.unwrap().0["unread"], 1);
+        let first = list_alerts(
+            State(st.clone()),
+            headers_for_test.clone(),
+            Query(HashMap::from([("limit".into(), "1".into())])),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(first["alerts"][0]["id"], "shared");
+        let cursor = first["next_cursor"].as_str().unwrap();
         for code in [404, 503, 200] {
             http_status.store(code, Ordering::SeqCst);
             authority.store(false, Ordering::SeqCst);
             assert_eq!(count().await.unwrap().0["unread"], 0);
+            let second = list_alerts(
+                State(st.clone()),
+                headers_for_test.clone(),
+                Query(HashMap::from([
+                    ("after".into(), cursor.to_owned()),
+                    ("limit".into(), "1".into()),
+                ])),
+            )
+            .await
+            .unwrap()
+            .0;
+            assert_eq!(second["alerts"][0]["id"], "new-100");
+            assert_eq!(second["verification_pending"], false);
             for read in [false, true] {
                 st.store.mark_alert_read("shared", read).unwrap();
                 let result = revoked().await.unwrap().0;
+                assert_eq!(result["verification_pending"], false);
                 assert!(!result["alerts"]
                     .as_array()
                     .unwrap()

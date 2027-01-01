@@ -82,10 +82,10 @@ async function respond(route) {
   if (path === "/api/alerts/unread-count") return send({unread:2});
   if (path === "/api/alerts" && paginated) {
     const scoped = url.searchParams.get("guild") === "999123";
-    const second = url.searchParams.get("offset") === "100";
+    const second = url.searchParams.get("after") === "1234:notice-99";
     const rows = second ? [protectedAlert] : Array.from({length:100}, (_,i) => ({...ordinaryAlert, id:"notice-" + i}));
     return send({alerts:scoped ? rows : [], scopes:["guild:100","guild:999123"], verification_pending:!scoped,
-      has_more:scoped && !second, can_mark_all:false});
+      next_cursor: scoped && !second ? "1234:notice-99" : null, can_mark_all:false});
   }
   if (path === "/api/alerts") return send({alerts:[protectedAlert, ordinaryAlert], can_mark_all:olderUnread || !ordinaryAlert.read || protectedAlert.can_acknowledge});
   if (path === "/api/alerts/ticket/read" && request.method() === "POST") {

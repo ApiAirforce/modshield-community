@@ -50,25 +50,25 @@
   let canMarkAll = $state(false);
   let guilds = $state<string[]>([]);
   let guild = $state("");
-  let offset = $state(0);
-  let hasMore = $state(false);
+  let cursors = $state<string[]>([]);
+  let nextCursor = $state("");
   let verificationPending = $state(false);
   const pageSize = 100;
   let err = $state<string | null>(null);
   let seq = 0;
 
-  async function load(start = offset, server = guild) {
+  async function load(history: string[] = cursors, server = guild) {
     const my = ++seq;
     loading = true;
     err = null;
     const params = new URLSearchParams({ limit: String(pageSize) });
     if (server) params.set("guild", server);
-    if (start) params.set("offset", String(start));
+    if (history.length) params.set("after", history[history.length - 1]);
     const r = await api<{
       alerts?: Alert[];
       can_mark_all?: boolean;
       scopes?: string[];
-      has_more?: boolean;
+      next_cursor?: string | null;
       verification_pending?: boolean;
     }>("/api/alerts?" + params.toString());
     if (my !== seq) return;
@@ -76,16 +76,16 @@
     if (!r.ok) {
       alerts = [];
       canMarkAll = false;
-      hasMore = false;
+      nextCursor = "";
       verificationPending = false;
-      offset = 0;
+      cursors = [];
       err = r.body.error || "Failed to load alerts";
       return;
     }
-    offset = start;
+    cursors = history;
     guild = server;
     guilds = [...new Set((r.body.scopes ?? []).filter(s => s.startsWith("guild:")).map(s => s.slice(6)))];
-    hasMore = r.body.has_more ?? false;
+    nextCursor = r.body.next_cursor ?? "";
     verificationPending = r.body.verification_pending ?? false;
     alerts = r.body.alerts || [];
     canMarkAll = !guild && (r.body.can_mark_all ?? (alerts.length >= pageSize || alerts.some(canMark)));
@@ -159,7 +159,7 @@
       Server
       <select class="min-w-0 max-w-full rounded-md border bg-background px-2 py-1.5"
         value={guild} disabled={loading}
-        onchange={(event) => void load(0, event.currentTarget.value)}>
+        onchange={(event) => void load([], event.currentTarget.value)}>
         <option value="">All servers</option>
         {#each guilds as id}
           <option value={id}>{id}</option>
@@ -181,7 +181,7 @@
     <p class="text-sm text-muted-foreground">Loading…</p>
   {/if}
 
-  {#if !loading && !err && !verificationPending && !offset && alerts.length === 0}
+  {#if !loading && !err && !verificationPending && !cursors.length && alerts.length === 0}
     <Card>
       <CardContent class="flex flex-col items-center gap-2 py-12 text-center">
         <Bell class="h-8 w-8 text-muted-foreground/50" />
@@ -249,13 +249,13 @@
       </li>
     {/each}
   </ul>
-  {#if offset || hasMore}
+  {#if cursors.length || nextCursor}
     <nav aria-label="Alert pages" class="flex flex-wrap items-center justify-between gap-2">
-      <Button type="button" size="sm" variant="outline" disabled={loading || offset === 0}
-        onclick={() => void load(Math.max(0, offset - pageSize))}>Newer alerts</Button>
-      <span class="text-xs text-muted-foreground" aria-live="polite">Page {offset / pageSize + 1}</span>
-      <Button type="button" size="sm" variant="outline" disabled={loading || !hasMore}
-        onclick={() => void load(offset + pageSize)}>Older alerts</Button>
+      <Button type="button" size="sm" variant="outline" disabled={loading || !cursors.length}
+        onclick={() => void load(cursors.slice(0, -1))}>Newer alerts</Button>
+      <span class="text-xs text-muted-foreground" aria-live="polite">Page {cursors.length + 1}</span>
+      <Button type="button" size="sm" variant="outline" disabled={loading || !nextCursor}
+        onclick={() => void load([...cursors, nextCursor])}>Older alerts</Button>
     </nav>
   {/if}
 </div>

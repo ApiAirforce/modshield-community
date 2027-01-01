@@ -78,7 +78,9 @@ remove is not handled.
   outstanding edits have settled. A read alone does not clear an incident.
   A successful repair cannot clear a conflicting move that is still in
   flight, even after a restart. Once the delayed move arrives, repeat the
-  desired status command. Closing the ticket also ends the incident.
+  desired status command. Repeated edits to the same category and
+  incidents from before tracking began can have indistinguishable
+  outcomes. These stay flagged until the ticket closes.
   Marking an alert as read only acknowledges the notification.
 - Ticket warnings require a current team role or a live Discord management
   check. Team viewers can read them. If a check times out, select the

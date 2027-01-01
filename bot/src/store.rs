@@ -409,6 +409,37 @@ pub struct XpGain {
     pub leveled_up: bool,
 }
 
+/// Outstanding attempts are counted independently. After a successful retry
+/// to the same parent, a subsequent GET can no longer identify which edit
+/// landed. There is also no attribution for incidents predating the journal.
+#[derive(Clone, Default, Deserialize, Serialize)]
+pub(crate) struct TicketEdits {
+    pub(crate) attempts: std::collections::BTreeMap<u64, u64>,
+    pub(crate) unknown: bool,
+}
+
+impl TicketEdits {
+    pub(crate) fn is_empty(&self) -> bool {
+        !self.unknown && self.attempts.is_empty()
+    }
+
+    pub(crate) fn begin(&mut self, target: u64) {
+        let n = self.attempts.entry(target).or_default();
+        *n = n.saturating_add(1);
+        self.unknown |= *n > 1;
+    }
+
+    pub(crate) fn confirmed(&mut self, previous: u64, target: u64) {
+        // This is the snapshot from BEFORE dispatch. Never subtract an older
+        // attempt for the current target. If two edits can explain the same
+        // observation, only ticket closure retires that uncertainty.
+        self.unknown |= self.attempts.contains_key(&target);
+        if !self.unknown && previous != target && self.attempts.get(&previous) == Some(&1) {
+            self.attempts.remove(&previous);
+        }
+    }
+}
+
 /// The embedded store. Cheap to clone-share behind an `Arc`; `redb::Database`
 /// is `Send + Sync`.
 pub struct RedbStore {
@@ -3372,10 +3403,7 @@ impl RedbStore {
     /// The caller holds the channel lifecycle guard. Write the intent before
     /// sending the PATCH, so cancellation or restart cannot forget a late edit.
     /// No transaction spans the network request. Zero means no parent.
-    pub(crate) fn ticket_edits(
-        &self,
-        channel: u64,
-    ) -> Result<std::collections::BTreeSet<u64>, String> {
+    pub(crate) fn ticket_edits(&self, channel: u64) -> Result<TicketEdits, String> {
         let r = self.db.begin_read().map_err(|e| e.to_string())?;
         let cfg = r.open_table(CONFIG).map_err(|e| e.to_string())?;
         let value = cfg
@@ -3383,20 +3411,36 @@ impl RedbStore {
             .map_err(|e| e.to_string())?;
         match value {
             Some(raw) => serde_json::from_str(raw.value()).map_err(|e| e.to_string()),
-            None => Ok(Default::default()),
+            None => {
+                let legacy = cfg
+                    .get(Self::incident_key(channel).as_str())
+                    .map_err(|e| e.to_string())?
+                    .is_some();
+                Ok(TicketEdits {
+                    unknown: legacy,
+                    ..Default::default()
+                })
+            }
         }
     }
 
     pub(crate) fn save_ticket_edits(
         &self,
         channel: u64,
-        pending: &std::collections::BTreeSet<u64>,
+        pending: &TicketEdits,
     ) -> Result<(), String> {
         let w = self.db.begin_write().map_err(|e| e.to_string())?;
         {
             let key = Self::moving_key(channel);
             let mut cfg = w.open_table(CONFIG).map_err(|e| e.to_string())?;
-            if pending.is_empty() {
+            // An empty journal accompanying an incident is distinct from a
+            // legacy marker with no journal. Preserve it until commit or close.
+            if pending.is_empty()
+                && cfg
+                    .get(Self::incident_key(channel).as_str())
+                    .map_err(|e| e.to_string())?
+                    .is_none()
+            {
                 cfg.remove(key.as_str()).map_err(|e| e.to_string())?;
             } else {
                 let targets = serde_json::to_string(pending).map_err(|e| e.to_string())?;
@@ -3425,6 +3469,17 @@ impl RedbStore {
             let mut cfg = w.open_table(CONFIG).map_err(|e| e.to_string())?;
             if cfg.get(key.as_str()).map_err(|e| e.to_string())?.is_some() {
                 return Ok(());
+            }
+            let journal = Self::moving_key(channel);
+            if cfg
+                .get(journal.as_str())
+                .map_err(|e| e.to_string())?
+                .is_none()
+            {
+                let empty =
+                    serde_json::to_string(&TicketEdits::default()).map_err(|e| e.to_string())?;
+                cfg.insert(journal.as_str(), empty.as_str())
+                    .map_err(|e| e.to_string())?;
             }
             let json = serde_json::to_string(alert).map_err(|e| e.to_string())?;
             let mut alerts = w.open_table(ALERTS).map_err(|e| e.to_string())?;

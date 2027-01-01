@@ -682,8 +682,8 @@ impl std::fmt::Display for ApplyError {
 }
 
 /// A successful PATCH only confirms that edit. A conflicting, unobserved
-/// earlier PATCH can still arrive. Keep its target until we see that move
-/// land or a confirmed move to the same target makes it non-conflicting.
+/// earlier PATCH can still arrive. A retry of the same target cannot prove
+/// delivery of the original request either. Keep its own journal entry.
 async fn set_parent(
     http: &Http,
     store: &RedbStore,
@@ -701,7 +701,7 @@ async fn set_parent(
     let target = parent.map_or(0, |id| id.get());
     let mut pending = store.ticket_edits(ch)?;
     let mut journal = pending.clone();
-    journal.insert(target);
+    journal.begin(target);
     store.save_ticket_edits(ch, &journal)?;
     let edit = EditChannel::new().category(parent);
     let save = |targets| {
@@ -732,14 +732,8 @@ async fn set_parent(
             }
         }
     }
-    pending.remove(&target);
-    pending.remove(&previous.map_or(0, |id| id.get()));
+    pending.confirmed(previous.map_or(0, |id| id.get()), target);
     save(&pending)?;
-    if !pending.is_empty() {
-        return Err(ApplyError::NeedsReconciliation(
-            "an earlier conflicting category edit is still unresolved".into(),
-        ));
-    }
     Ok(())
 }
 
@@ -803,7 +797,10 @@ async fn apply_status(
     };
     // A GET can still see the old category while an earlier PATCH is pending.
     // Save the requested status, but only a confirmed edit resolves an incident.
-    let confirmed = matches!(placement, Placement::Moved { .. });
+    let confirmed = matches!(placement, Placement::Moved { .. })
+        && store
+            .ticket_edits(channel.get())
+            .is_ok_and(|edits| edits.is_empty());
     let saved = if confirmed {
         store.confirm_ticket_placement(channel.get(), Some(&state))
     } else {
@@ -1163,6 +1160,10 @@ async fn run_command(
                         )
                         .await
                         .is_ok();
+                    let confirmed = confirmed
+                        && store
+                            .ticket_edits(channel.get())
+                            .is_ok_and(|edits| edits.is_empty());
                     if !confirmed {
                         unconfirmed = true;
                         format!("Ticket currently appears in **{}**. The repair was not confirmed. An earlier move may still be pending. Check the category and retry the command.", target.label())
@@ -2105,12 +2106,13 @@ mod tests {
         assert_eq!(saved_status(s, "1", ch), Some(QueueStatus::WaitingTeam));
         assert_eq!(discord.ticket.lock().unwrap().answers.len(), 1);
 
-        // Once a move confirms, status updates and the dedup flag resets.
+        // The retry updates status, but cannot retire older outstanding edits.
         discord.ticket.lock().unwrap().readable = true;
         discord.ticket.lock().unwrap().parent = "9001".into();
         route_batch(&discord.http, s, gid, cid, &[reply(503, 7)]).await;
         assert_eq!(saved_status(s, "1", ch), Some(QueueStatus::WaitingUser));
-        assert!(!reconciliation_notified(ch));
+        assert!(reconciliation_notified(ch));
+        assert!(s.ticket_edits(ch).unwrap().attempts[&9002] >= 2);
         forget_channel(ch);
     }
 
@@ -2154,14 +2156,15 @@ mod tests {
         assert_eq!(discord.ticket.lock().unwrap().answers.len(), 1);
         assert_eq!(s.list_alerts(10).len(), 1);
 
-        // A confirmed placement resets suppression for the next incident.
+        // A same-target retry keeps the original incident and suppresses duplicates.
         discord.ticket.lock().unwrap().parent = "9001".into();
         route_batch(&discord.http, s, gid, cid, &[reply(604, 7)]).await;
         assert_eq!(saved_status(s, "1", ch), Some(QueueStatus::WaitingUser));
-        assert!(!reconciliation_notified(ch));
+        assert!(reconciliation_notified(ch));
+        assert!(s.ticket_alert_active(ch));
         route_batch(&discord.http, s, gid, cid, &[customer_reply(605, 42)]).await;
-        assert_eq!(s.list_alerts(10).len(), 2);
-        assert_eq!(discord.ticket.lock().unwrap().answers.len(), 2);
+        assert_eq!(s.list_alerts(10).len(), 1);
+        assert_eq!(discord.ticket.lock().unwrap().answers.len(), 1);
         forget_channel(ch);
     }
 
@@ -2378,7 +2381,7 @@ mod tests {
         discord.ticket.lock().unwrap().reject_messages = true;
         route_batch(&discord.http, s, gid, cid, &[reply(900, 7)]).await;
         assert!(s.ticket_alert_active(ch));
-        assert!(s.ticket_edits(ch).unwrap().contains(&9002));
+        assert!(s.ticket_edits(ch).unwrap().attempts.contains_key(&9002));
         forget_channel(ch);
         let reopened = db.reopen();
         let s = &reopened.store;
@@ -2391,7 +2394,7 @@ mod tests {
         msg.id = serenity::all::MessageId::new(901);
         run_command(&discord.http, s, &msg, gid, repair, &guard).await;
         assert!(s.ticket_alert_active(ch));
-        assert!(s.ticket_edits(ch).unwrap().contains(&9002));
+        assert!(s.ticket_edits(ch).unwrap().attempts.contains_key(&9002));
         {
             let mut t = discord.ticket.lock().unwrap();
             assert_eq!(t.moves, ["9002", "9001"]);
@@ -2411,6 +2414,75 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn retry_to_same_target_and_move_back_preserve_unattributed_attempts() {
+        for (ch, legacy) in [(9_000_050, false), (9_000_051, true)] {
+            let db = TempDb::new(if legacy {
+                "legacy-pending"
+            } else {
+                "same-target-pending"
+            });
+            let s = &db.store;
+            let gid = GuildId::new(1);
+            let cid = ChannelId::new(ch);
+            moving_cfg().save_for_guild(s, "1").unwrap();
+            s.remember_ticket("1", ch, 42).unwrap();
+            save_state(s, "1", ch, 42, QueueStatus::WaitingTeam);
+            let discord =
+                MovingDiscord::start(ch, &[Edit::Held, Edit::Confirmed, Edit::Confirmed]).await;
+            discord.ticket.lock().unwrap().reject_messages = true;
+            route_batch(&discord.http, s, gid, cid, &[reply(950, 7)]).await;
+            assert!(s.ticket_alert_active(ch));
+            if legacy {
+                s.delete_config_blob(&format!("ticket_pending_parents:{ch}"))
+                    .unwrap();
+            } else {
+                route_batch(&discord.http, s, gid, cid, &[reply(951, 7)]).await;
+                assert_eq!(saved_status(s, "1", ch), Some(QueueStatus::WaitingUser));
+                assert_eq!(s.ticket_edits(ch).unwrap().attempts[&9002], 1);
+            }
+            assert!(s.ticket_alert_active(ch));
+            forget_channel(ch);
+            let db = db.reopen();
+            let s = &db.store;
+            assert!(s.ticket_edits(ch).unwrap().unknown);
+            if legacy {
+                let mut msg = Message::default();
+                msg.author.id = UserId::new(7);
+                msg.guild_id = Some(gid);
+                msg.channel_id = cid;
+                msg.id = serenity::all::MessageId::new(952);
+                let guard = ChannelGuard::try_acquire(ch).unwrap();
+                run_command(
+                    &discord.http,
+                    s,
+                    &msg,
+                    gid,
+                    StatusCommand::Set(QueueStatus::WaitingTeam),
+                    &guard,
+                )
+                .await;
+            } else {
+                route_batch(&discord.http, s, gid, cid, &[customer_reply(953, 42)]).await;
+            }
+            assert_eq!(saved_status(s, "1", ch), Some(QueueStatus::WaitingTeam));
+            {
+                let mut t = discord.ticket.lock().unwrap();
+                assert_eq!(t.moves.len(), if legacy { 2 } else { 3 });
+                assert_eq!(t.parent, "9001");
+                t.parent = t.moves[0].clone();
+                assert_eq!(t.parent, "9002");
+            }
+            assert!(s.ticket_alert_active(ch));
+            assert!(s.ticket_edits(ch).unwrap().unknown);
+            assert_eq!(s.list_alerts(10).len(), 1);
+            on_closed(s, "1", cid).await;
+            assert!(!s.ticket_alert_active(ch));
+            assert!(s.ticket_edits(ch).unwrap().is_empty());
+            forget_channel(ch);
+        }
+    }
+
+    #[tokio::test]
     async fn manual_repair_reconfirms_after_restart_without_changing_parent() {
         let ch = 9_000_048;
         let gid = GuildId::new(1);
@@ -2420,7 +2492,7 @@ mod tests {
         s.remember_ticket("1", ch, 42).unwrap();
         save_state(s, "1", ch, 42, QueueStatus::WaitingTeam);
         let discord =
-            MovingDiscord::start(ch, &[Edit::Confirmed, Edit::LostAck, Edit::Confirmed]).await;
+            MovingDiscord::start(ch, &[Edit::Confirmed, Edit::Rejected, Edit::Confirmed]).await;
         let cid = ChannelId::new(ch);
         discord.ticket.lock().unwrap().reject_messages = true;
         warn_reconciliation(&discord.http, s, gid, cid, "unconfirmed").await;
