@@ -3192,6 +3192,7 @@ impl AlertBudget {
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum AlertQuery {
+    Identity,
     Scoped,
     Inbox,
     Count,
@@ -3202,12 +3203,12 @@ impl AlertBudget {
     // Change the starting point on each new multi-server pass. Keep unread
     // servers ahead of history. Even a perpetually slow first page cannot
     // prevent later servers from getting a turn when the deadline expires.
-    fn rotate(
+    fn rotate<T>(
         &self,
         actor: &str,
         effective: &str,
         op: AlertQuery,
-        ids: &mut [String],
+        ids: &mut [T],
         priority: usize,
     ) {
         if ids.len() < 2 {
@@ -3235,20 +3236,16 @@ struct AlertReads<'a> {
     st: &'a AppState,
     budget: &'a AlertBudget,
     actor: &'a str,
-    wait: bool,
 }
 
 impl AlertReads<'_> {
     async fn get(&self, url: &str, auth: &str) -> Result<Value, DiscordReadError> {
-        // Bulk checks may cross a rolling-window boundary within their
+        // All checks may cross a rolling-window boundary within their
         // existing per-server and whole-request deadlines. At most eight
-        // batches can wait, and no lock or permit is held during the pause.
+        // batches per lane can wait. No HTTP slot or lock spans the pause.
         let _permit = loop {
             if let Some(permit) = self.budget.reserve(self.actor) {
                 break permit;
-            }
-            if !self.wait {
-                return Err(DiscordReadError::Unavailable);
             }
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         };
@@ -3300,7 +3297,7 @@ async fn verify_alert_servers(
     let Some(account) = st.store.get_account(&session.account_id) else {
         return verified;
     };
-    let users: Vec<_> = account
+    let mut users: Vec<_> = account
         .identities
         .iter()
         .filter(|i| {
@@ -3341,8 +3338,17 @@ async fn verify_alert_servers(
             .impersonator_id
             .as_deref()
             .unwrap_or(&session.account_id),
-        wait: candidates.len() > 1,
     };
+    // A long identity list must not starve identities at the end if a
+    // request times out. Start elsewhere on the next pass. The effective
+    // account still supplies all identities and each grant is fetched live.
+    budget.rotate(
+        reads.actor,
+        &session.account_id,
+        AlertQuery::Identity,
+        &mut users,
+        0,
+    );
     let lookups = stream::iter(candidates).map(|guild| {
         let auth = &auth;
         let users = &users;
@@ -9516,6 +9522,7 @@ mod tests {
                 guilds.fetch_add(1, Ordering::SeqCst);
                 async move { Json(json!({"id":guild,"owner_id":"42","roles":[{"id":"7","permissions":"32"}]})) }
             }))
+            .route("/guilds/:guild/members/74", get(|| async { Json(json!({"user":{"id":"74"},"roles":["7"]})) }))
             .route("/guilds/:guild/members/73", get(move || {
                 members.fetch_add(1, Ordering::SeqCst);
                 let roles = if grant.load(Ordering::SeqCst) { vec!["7"] } else { vec![] };
@@ -9570,15 +9577,16 @@ mod tests {
         for _ in 0..3 {
             assert!(st.scoped_budget.reserve("a").is_some());
         }
-        let denied = list_alerts(State(st.clone()), headers.clone(), scoped("104"))
-            .await
-            .unwrap()
-            .0;
+        let retry = list_alerts(State(st.clone()), headers.clone(), scoped("104"));
+        tokio::pin!(retry);
+        // No member read or grant is possible before the next window.
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(350), &mut retry)
+                .await
+                .is_err()
+        );
         assert_eq!(guild_hits.load(Ordering::SeqCst), 1);
         assert_eq!(member_hits.load(Ordering::SeqCst), 0);
-        assert_eq!(denied["alerts"], json!([]));
-        assert_eq!(denied["verification_pending"], true);
-
         // A delegated request verifies the effective account's member but is
         // charged only to the actor even while the target's quota is spent.
         let mut delegated = session.clone();
@@ -9601,6 +9609,11 @@ mod tests {
                 .count(),
             2
         );
+
+        let retried = retry.await.unwrap().0;
+        assert_eq!(retried["verification_pending"], false);
+        assert_eq!(retried["alerts"][0]["id"], "warning-104");
+        assert_eq!(member_hits.load(Ordering::SeqCst), 2);
 
         let all = list_alerts(State(st.clone()), headers.clone(), Query(HashMap::new()))
             .await
@@ -9625,15 +9638,97 @@ mod tests {
             .unwrap()
             .0;
         assert_eq!(all["alerts"], json!([]));
+        for _ in 0..4 {
+            drop(st.alert_budget.reserve("a"));
+        }
+        assert!(st.alert_budget.reserve("a").is_none());
+        let before_guild = guild_hits.load(Ordering::SeqCst);
+        let before_member = member_hits.load(Ordering::SeqCst);
         let empty = list_alerts(State(st.clone()), headers.clone(), scoped("105"))
             .await
             .unwrap()
             .0;
+        assert_eq!(guild_hits.load(Ordering::SeqCst), before_guild + 1);
+        assert_eq!(member_hits.load(Ordering::SeqCst), before_member + 1);
         assert_eq!(empty["verification_pending"], false);
         assert_eq!(empty["alerts"], json!([]));
         allowed.store(true, Ordering::SeqCst);
         let ack = alerts_read_all(State(st.clone()), headers).await.unwrap().0;
         assert_eq!(ack["marked"], 5);
+        // A fresh two-server inbox consumes the full aggregate actor budget.
+        // Marking one row immediately must perform a fresh lookup next window.
+        let mut two = session.clone();
+        two.guilds.truncate(2);
+        put_session(&st, "two-servers", two);
+        let mut two_headers = HeaderMap::new();
+        two_headers.insert(header::COOKIE, "session=two-servers".parse().unwrap());
+        for id in ["warning-100", "warning-101"] {
+            st.store.mark_alert_read(id, false).unwrap();
+        }
+        let mut two_st = st.clone();
+        two_st.alert_budget = Arc::new(AlertBudget::default());
+        let inbox = list_alerts(
+            State(two_st.clone()),
+            two_headers.clone(),
+            Query(HashMap::new()),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(inbox["alerts"].as_array().unwrap().len(), 2);
+        assert_eq!(inbox["alerts"][0]["can_acknowledge"], true);
+        assert!(two_st.alert_budget.reserve("a").is_none());
+        let before_member = member_hits.load(Ordering::SeqCst);
+        let ok = alert_mark_read(
+            State(two_st.clone()),
+            two_headers.clone(),
+            Path("warning-101".into()),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(ok["ok"], true);
+        assert_eq!(member_hits.load(Ordering::SeqCst), before_member + 1);
+        allowed.store(false, Ordering::SeqCst);
+        assert_eq!(
+            alert_mark_read(
+                State(two_st.clone()),
+                two_headers.clone(),
+                Path("warning-100".into())
+            )
+            .await
+            .unwrap_err()
+            .0,
+            StatusCode::FORBIDDEN
+        );
+        assert!(!st.store.get_alert("warning-100").unwrap().read);
+        allowed.store(true, Ordering::SeqCst);
+        drop(two_st);
+
+        // Only the fourth linked member has permission. Earlier identities
+        // get 404s from the mock. The fifth HTTP call needs another window.
+        let account: Account = serde_json::from_value(json!({
+            "id":"four","identities":[
+                {"provider":"discord","provider_user_id":"70"},
+                {"provider":"discord","provider_user_id":"71"},
+                {"provider":"discord","provider_user_id":"72"},
+                {"provider":"discord","provider_user_id":"74"}
+            ]
+        }))
+        .unwrap();
+        st.store.save_account(&account).unwrap();
+        let mut four = session.clone();
+        four.account_id = "four".into();
+        put_session(&st, "four-linked", four);
+        two_headers.insert(header::COOKIE, "session=four-linked".parse().unwrap());
+        st.scoped_budget = Arc::new(AlertBudget::default());
+        let selected = list_alerts(State(st.clone()), two_headers, scoped("100"))
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(selected["verification_pending"], false);
+        assert_eq!(selected["alerts"][0]["id"], "warning-100");
+        assert_eq!(selected["alerts"][0]["can_acknowledge"], true);
         server.abort();
         drop(st);
         std::fs::remove_file(path).unwrap();
@@ -9902,10 +9997,9 @@ mod tests {
         let mut limited = st.clone();
         limited.alert_budget = Arc::new(AlertBudget::default());
         limited.scoped_budget = Arc::new(AlertBudget::default());
-        for _ in 0..4 {
-            assert!(limited.alert_budget.reserve("a").is_some());
-            assert!(limited.scoped_budget.reserve("a").is_some());
-        }
+        // Keep all queue slots occupied so no check can be admitted.
+        let _full = limited.alert_budget.batches.try_acquire_many(8).unwrap();
+        let _scoped_full = limited.scoped_budget.batches.try_acquire_many(8).unwrap();
         let denied = list_alerts(
             State(limited.clone()),
             headers_for_test.clone(),
@@ -9939,7 +10033,7 @@ mod tests {
             StatusCode::SERVICE_UNAVAILABLE
         );
         assert_eq!(
-            alerts_read_all(State(limited), headers_for_test.clone())
+            alerts_read_all(State(limited.clone()), headers_for_test.clone())
                 .await
                 .unwrap()
                 .0["marked"],
