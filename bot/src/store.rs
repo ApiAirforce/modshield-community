@@ -412,6 +412,8 @@ pub struct XpGain {
 /// is `Send + Sync`.
 pub struct RedbStore {
     db: Database,
+    #[cfg(test)]
+    pub(crate) fail_next_commit: std::sync::atomic::AtomicBool,
 }
 
 impl RedbStore {
@@ -436,7 +438,11 @@ impl RedbStore {
             w.open_table(LEAD_MSGS).map_err(|e| e.to_string())?;
         }
         w.commit().map_err(|e| e.to_string())?;
-        Ok(Self { db })
+        Ok(Self {
+            db,
+            #[cfg(test)]
+            fail_next_commit: Default::default(),
+        })
     }
 
     fn get_str(&self, table: TableDefinition<&str, &str>, key: &str) -> Option<String> {
@@ -1421,11 +1427,22 @@ impl RedbStore {
 
     pub fn update_support_ticket(&self, ticket: &SupportTicket) -> Result<(), String> {
         let json = serde_json::to_string(ticket).map_err(|e| e.to_string())?;
-        self.put_str(
-            SUPPORT_TICKETS,
-            &format!("{}:{}", ticket.guild_id, ticket.id),
-            &json,
-        )
+        let key = format!("{}:{}", ticket.guild_id, ticket.id);
+        let w = self.db.begin_write().map_err(|e| e.to_string())?;
+        {
+            let mut tickets = w.open_table(SUPPORT_TICKETS).map_err(|e| e.to_string())?;
+            tickets
+                .insert(key.as_str(), json.as_str())
+                .map_err(|e| e.to_string())?;
+            if ticket.status == TicketStatus::Closed {
+                if let Ok(ch) = ticket.channel_id.trim().parse::<u64>() {
+                    let mut cfg = w.open_table(CONFIG).map_err(|e| e.to_string())?;
+                    cfg.remove(Self::incident_key(ch).as_str())
+                        .map_err(|e| e.to_string())?;
+                }
+            }
+        }
+        w.commit().map_err(|e| e.to_string())
     }
 
     /// Mark ticket closed by Discord channel (idempotent if already closed / missing).
@@ -3345,6 +3362,50 @@ impl RedbStore {
 
     // ── alerts (operator / account / guild inbox) ────────────────────────────
 
+    fn incident_key(channel: u64) -> String {
+        format!("ticket_reconciliation:{channel}")
+    }
+
+    pub(crate) fn ticket_alert_active(&self, channel: u64) -> bool {
+        self.get_str(CONFIG, &Self::incident_key(channel)).is_some()
+    }
+
+    /// The alert and suppression marker must survive a restart together.
+    /// Discord channel IDs are globally unique. Acknowledgement does not
+    /// resolve an incident, and a later incident gets a fresh alert ID.
+    pub(crate) fn push_ticket_alert(&self, channel: u64, alert: &Alert) -> Result<(), String> {
+        let w = self.db.begin_write().map_err(|e| e.to_string())?;
+        {
+            let key = Self::incident_key(channel);
+            let mut cfg = w.open_table(CONFIG).map_err(|e| e.to_string())?;
+            if cfg.get(key.as_str()).map_err(|e| e.to_string())?.is_some() {
+                return Ok(());
+            }
+            let json = serde_json::to_string(alert).map_err(|e| e.to_string())?;
+            let mut alerts = w.open_table(ALERTS).map_err(|e| e.to_string())?;
+            alerts
+                .insert(alert.id.as_str(), json.as_str())
+                .map_err(|e| e.to_string())?;
+            cfg.insert(key.as_str(), alert.id.as_str())
+                .map_err(|e| e.to_string())?;
+        }
+        #[cfg(test)]
+        if self
+            .fail_next_commit
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err("injected commit failure".into());
+        }
+        w.commit().map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn clear_ticket_alert(&self, channel: u64) -> Result<(), String> {
+        if self.ticket_alert_active(channel) {
+            self.del_key(CONFIG, &Self::incident_key(channel))?;
+        }
+        Ok(())
+    }
+
     pub fn push_alert(&self, alert: &Alert) -> Result<(), String> {
         let j = serde_json::to_string(alert).map_err(|e| e.to_string())?;
         self.put_str(ALERTS, &alert.id, &j)
@@ -3414,11 +3475,15 @@ impl RedbStore {
         self.push_alert(&a)
     }
 
-    pub fn mark_scopes_read(&self, scopes: &[String]) -> Result<u32, String> {
+    pub fn mark_scopes_read(
+        &self,
+        scopes: &[String],
+        allowed: impl Fn(&Alert) -> bool,
+    ) -> Result<u32, String> {
         let set: std::collections::HashSet<&str> = scopes.iter().map(|s| s.as_str()).collect();
         let mut n = 0u32;
         for mut a in self.all_values::<Alert>(ALERTS) {
-            if !a.read && set.contains(a.scope.as_str()) {
+            if !a.read && set.contains(a.scope.as_str()) && allowed(&a) {
                 a.read = true;
                 self.push_alert(&a)?;
                 n += 1;

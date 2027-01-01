@@ -234,6 +234,19 @@ fn reconciliation_notified(channel: u64) -> bool {
     })
 }
 
+/// Called with the lifecycle lock after the dashboard close transaction
+/// has removed the durable incident marker.
+pub(crate) fn dashboard_closed(channel: u64) {
+    set_reconciliation_notified(channel, false);
+}
+
+fn placement_confirmed(store: &RedbStore, channel: u64) {
+    set_reconciliation_notified(channel, false);
+    if let Err(err) = store.clear_ticket_alert(channel) {
+        eprintln!("ticket queue: could not clear alert for {channel}: {err}");
+    }
+}
+
 fn set_reconciliation_notified(channel: u64, notified: bool) {
     with_slots(|slots| {
         if notified {
@@ -831,6 +844,7 @@ pub async fn on_closed(store: &RedbStore, guild: &str, channel: ChannelId) {
     if let Err(e) = store.close_support_ticket_by_channel(guild, channel.get(), closed_unix) {
         eprintln!("⚠️ tickets record close failed: {e}");
     }
+    placement_confirmed(store, channel.get());
     let _ = store.forget_ticket(guild, channel.get());
     let ch = channel.get().to_string();
     if TicketQueueState::load(store, guild, &ch).is_some() {
@@ -927,7 +941,7 @@ async fn warn_reconciliation(
             return;
         }
         let alert = Alert {
-            id: format!("{}-{guild}-{channel}", RedbStore::new_alert_id()),
+            id: format!("{}-{guild}-{channel}-{:016x}", RedbStore::new_alert_id(), rand::random::<u64>()),
             created_unix: chrono::Utc::now().timestamp(),
             scope: format!("guild:{guild}"),
             severity: "warn".into(),
@@ -940,7 +954,7 @@ async fn warn_reconciliation(
             read: false,
             meta: serde_json::json!({"guild": guild.to_string(), "channel": channel.to_string()}),
         };
-        if let Err(err) = store.push_alert(&alert) {
+        if let Err(err) = store.push_ticket_alert(channel.get(), &alert) {
             eprintln!(
                 "ticket queue: guild {guild} #{channel}: could not save dashboard alert: {err}"
             );
@@ -1060,14 +1074,14 @@ async fn run_command(
             let unconfirmed = matches!(placed, Err(ApplyError::NeedsReconciliation(_)));
             let text = match placed {
                 Ok(Some(_)) => {
-                    set_reconciliation_notified(channel.get(), false);
+                    placement_confirmed(store, channel.get());
                     format!(
                         "Ticket is already **{}**; moved it to its category.",
                         target.label()
                     )
                 }
                 Ok(None) => {
-                    set_reconciliation_notified(channel.get(), false);
+                    placement_confirmed(store, channel.get());
                     format!("Ticket is already **{}**.", target.label())
                 }
                 Err(e) => {
@@ -1121,7 +1135,7 @@ async fn run_command(
                 Ok(()) => {
                     // Replies older than this command must not override it.
                     guard.mark_applied(message.id.get());
-                    set_reconciliation_notified(channel.get(), false);
+                    placement_confirmed(store, channel.get());
                     say(
                         ctx,
                         channel,
@@ -1242,12 +1256,13 @@ async fn route_batch(
         .await
         {
             Ok(()) => {
-                set_reconciliation_notified(channel.get(), false);
+                placement_confirmed(store, channel.get());
             }
             Err(e) => {
                 eprintln!("⚠️ ticket queue: guild {guild} #{}: {e}", channel.get());
                 if matches!(e, ApplyError::NeedsReconciliation(_))
                     && !reconciliation_notified(channel.get())
+                    && !store.ticket_alert_active(channel.get())
                 {
                     warn_reconciliation(
                         ctx,
@@ -2034,6 +2049,46 @@ mod tests {
         route_batch(&discord.http, s, gid, cid, &[customer_reply(605, 42)]).await;
         assert_eq!(s.list_alerts(10).len(), 2);
         assert_eq!(discord.ticket.lock().unwrap().answers.len(), 2);
+        forget_channel(ch);
+    }
+
+    #[tokio::test]
+    async fn alert_retry_restart_and_dashboard_reopen() {
+        let ch = 9_000_044;
+        let db = TempDb::new("retry-alert");
+        let s = &db.store;
+        moving_cfg().save_for_guild(s, "1").unwrap();
+        s.remember_ticket("1", ch, 42).unwrap();
+        let rec = s
+            .add_support_ticket("1", ch, 42, "default", 0, "", 1)
+            .unwrap();
+        save_state(s, "1", ch, 42, QueueStatus::WaitingTeam);
+        let discord = MovingDiscord::start(ch, &[Edit::Delayed; 4]).await;
+        discord.ticket.lock().unwrap().reject_messages = true;
+        let gid = GuildId::new(1);
+        let cid = ChannelId::new(ch);
+        s.fail_next_commit
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        for id in 1..=4 {
+            discord.ticket.lock().unwrap().parent = "9001".into();
+            route_batch(&discord.http, s, gid, cid, &[reply(700 + id, 7)]).await;
+            assert_eq!(s.list_alerts(10).len(), [0, 1, 2, 2][id as usize - 1]);
+            assert_eq!(s.ticket_alert_active(ch), id != 1);
+            if id == 1 {
+                assert!(!reconciliation_notified(ch));
+            } else if id == 2 {
+                assert!(reconciliation_notified(ch));
+                crate::dashboard::test_close_ticket(s, "1", rec.id).await;
+                assert!(!s.ticket_alert_active(ch));
+                assert!(!reconciliation_notified(ch));
+                crate::dashboard::test_reopen_ticket(s, "1", rec.id).await;
+            } else if id == 3 {
+                forget_channel(ch); // Drop the process-local state as on restart.
+            } else {
+                assert_eq!(discord.ticket.lock().unwrap().answers.len(), 3);
+            }
+        }
+        assert!(s.list_alerts(10).iter().all(|a| !a.read));
         forget_channel(ch);
     }
 

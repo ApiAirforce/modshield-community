@@ -2916,6 +2916,22 @@ async fn alerts_unread_count(State(st): State<AppState>, headers: HeaderMap) -> 
     Ok(Json(json!({ "unread": n })))
 }
 
+// Reading alerts is allowed for viewers. Acknowledging a ticket warning
+// changes one shared flag for all staff and needs live moderation rights.
+fn can_ack_alert(st: &AppState, session: &Session, alert: &Alert) -> bool {
+    if alert.kind != "ticket_category_unconfirmed" {
+        return true;
+    }
+    let Some(guild) = alert.scope.strip_prefix("guild:") else {
+        return false;
+    };
+    let claim = st
+        .store
+        .team_for_guild(guild)
+        .map(|c| st.store.member_role(&c.team_id, &session.account_id));
+    access_decision(session.manages(guild), claim, Access::Moderate)
+}
+
 async fn alert_mark_read(
     State(st): State<AppState>,
     headers: HeaderMap,
@@ -2927,7 +2943,7 @@ async fn alert_mark_read(
         .store
         .get_alert(&id)
         .ok_or_else(|| deny(StatusCode::NOT_FOUND, "alert not found"))?;
-    if !scopes.iter().any(|sc| sc == &alert.scope) {
+    if !scopes.iter().any(|sc| sc == &alert.scope) || !can_ack_alert(&st, &s, &alert) {
         return Err(deny(StatusCode::FORBIDDEN, "not your alert"));
     }
     st.store
@@ -2941,7 +2957,7 @@ async fn alerts_read_all(State(st): State<AppState>, headers: HeaderMap) -> ApiR
     let scopes = alert_scopes_for_session(&st, &s);
     let n = st
         .store
-        .mark_scopes_read(&scopes)
+        .mark_scopes_read(&scopes, |a| can_ack_alert(&st, &s, a))
         .map_err(|e| deny(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
     Ok(Json(json!({ "ok": true, "marked": n })))
 }
@@ -3501,6 +3517,14 @@ pub(crate) async fn test_close_ticket(store: &RedbStore, guild: &str, ticket_id:
         .unwrap();
 }
 
+#[cfg(test)]
+pub(crate) async fn test_reopen_ticket(store: &RedbStore, guild: &str, ticket_id: u64) {
+    let body: TicketPatchBody = serde_json::from_str(r#"{"status":"open"}"#).unwrap();
+    let _ = apply_ticket_patch(store, guild, ticket_id, body)
+        .await
+        .unwrap();
+}
+
 async fn apply_ticket_patch(
     store: &RedbStore,
     guild: &str,
@@ -3554,6 +3578,11 @@ async fn apply_ticket_patch(
     store
         .update_support_ticket(&t)
         .map_err(|e| deny(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
+    if t.status == airforce_modbot_core::TicketStatus::Closed {
+        if let Some(ch) = channel {
+            crate::ticket_queue::dashboard_closed(ch);
+        }
+    }
     Ok(Json(json!({
         "ok": true,
         "ticket": support_ticket_json(&t),
@@ -8858,6 +8887,79 @@ mod tests {
         assert_eq!(t.len(), 32);
         assert!(t.chars().all(|c| c.is_ascii_hexdigit()));
         assert_ne!(t, random_token());
+    }
+
+    #[tokio::test]
+    async fn only_moderators_can_acknowledge_shared_ticket_alerts() {
+        let (st, path) = test_dashboard_state();
+        let s = Session {
+            account_id: "a".into(),
+            display_name: "u".into(),
+            guilds: vec![GuildInfo {
+                id: "g1".into(),
+                name: "G1".into(),
+                icon: None,
+            }],
+            expires_unix: i64::MAX,
+            impersonator_id: None,
+            impersonator_name: None,
+            impersonation_via: None,
+            guilds_refreshed_unix: 0,
+        };
+        st.store
+            .create_team("ops", "Operators", "owner", 1)
+            .unwrap();
+        st.store
+            .add_member(&crate::store::TeamMember {
+                team_id: "ops".into(),
+                account_id: s.account_id.clone(),
+                role: TeamRole::Viewer,
+                added_unix: 2,
+                added_by: "owner".into(),
+            })
+            .unwrap();
+        st.store
+            .claim_guild(&GuildClaim {
+                guild: "999123".into(),
+                team_id: "ops".into(),
+                name: "Test".into(),
+                icon: None,
+                platform: "discord".into(),
+                claimed_by: "owner".into(),
+                claimed_unix: 3,
+            })
+            .unwrap();
+        let alert = Alert {
+            id: "shared".into(),
+            created_unix: 3,
+            scope: "guild:999123".into(),
+            severity: "warn".into(),
+            kind: "ticket_category_unconfirmed".into(),
+            title: "Check placement".into(),
+            body: String::new(),
+            href: String::new(),
+            read: false,
+            meta: serde_json::json!({}),
+        };
+        st.store.push_alert(&alert).unwrap();
+        let scopes = alert_scopes_for_session(&st, &s);
+        assert!(scopes.contains(&alert.scope));
+        let mark_all = || {
+            st.store
+                .mark_scopes_read(&scopes, |a| can_ack_alert(&st, &s, a))
+                .unwrap()
+        };
+        assert!(!can_ack_alert(&st, &s, &alert));
+        assert_eq!(mark_all(), 0);
+        assert!(!st.store.get_alert("shared").unwrap().read);
+        st.store
+            .set_member_role("ops", "a", TeamRole::Moderator)
+            .unwrap();
+        assert!(can_ack_alert(&st, &s, &alert));
+        assert_eq!(mark_all(), 1);
+        assert!(st.store.get_alert("shared").unwrap().read);
+        drop(st);
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]
