@@ -521,6 +521,9 @@ pub struct RedbStore {
     pub(crate) fail_next_commit: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     pub(crate) fail_next_journal_commit: std::sync::atomic::AtomicBool,
+    /// Written once by [`RedbStore::commit_between_reads`].
+    #[cfg(test)]
+    alert_between_reads: std::sync::Mutex<Option<Alert>>,
 }
 
 impl RedbStore {
@@ -553,6 +556,8 @@ impl RedbStore {
             fail_next_commit: Default::default(),
             #[cfg(test)]
             fail_next_journal_commit: Default::default(),
+            #[cfg(test)]
+            alert_between_reads: Default::default(),
         })
     }
 
@@ -3672,9 +3677,21 @@ impl RedbStore {
             return Vec::new();
         };
         let mut v = Self::all_values_in::<Alert>(&r, ALERTS);
+        #[cfg(test)]
+        self.commit_between_reads();
         v.extend(Self::all_values_in::<Alert>(&r, TICKET_ALERTS));
         v.sort_by(|a, b| a.id.cmp(&b.id));
         v
+    }
+
+    /// Commit the alert a test has queued. `all_alerts` and `get_alert` call this
+    /// after their first table, while their read transaction is open.
+    #[cfg(test)]
+    fn commit_between_reads(&self) {
+        let queued = self.alert_between_reads.lock().unwrap().take();
+        if let Some(alert) = queued {
+            self.push_alert(&alert).unwrap();
+        }
     }
 
     /// Insert unless the same `dedupe_key` was written within `window_secs`.
@@ -3701,7 +3718,10 @@ impl RedbStore {
     pub fn get_alert(&self, id: &str) -> Option<Alert> {
         // One transaction for both tables, as in `all_alerts`.
         let r = self.db.begin_read().ok()?;
-        Self::get_str_in(&r, ALERTS, id)
+        let ordinary = Self::get_str_in(&r, ALERTS, id);
+        #[cfg(test)]
+        self.commit_between_reads();
+        ordinary
             .or_else(|| Self::get_str_in(&r, TICKET_ALERTS, id))
             .and_then(|s| serde_json::from_str(&s).ok())
     }
@@ -4875,25 +4895,30 @@ mod tests {
         }
     }
 
-    /// With one transaction per table a reader sees the alert twice on its way to
-    /// TICKET_ALERTS and misses it on its way back.
+    /// The change commits right after the first table was read. With one
+    /// transaction per table the list would have the alert twice on its way to
+    /// TICKET_ALERTS, and both readers would miss it on its way back.
     #[test]
     fn alert_that_changes_tables_meanwhile_is_read_exactly_once() {
+        type Reader = fn(&RedbStore) -> Vec<Alert>;
         let ts = TempStore::new("alertsnapshot");
         let s = &ts.store;
-        let write = |kind: &str| s.push_alert(&alert("a1", kind, 1)).unwrap();
-        write("notice");
-        std::thread::scope(|scope| {
-            let writer = scope.spawn(|| {
-                for _ in 0..50 {
-                    write(TICKET_ALERT_KIND);
-                    write("notice");
-                }
-            });
-            while !writer.is_finished() {
-                assert_eq!(ids(&s.all_alerts()), ["a1"]);
-                assert!(s.get_alert("a1").is_some());
+        let readers: [(&str, Reader); 2] = [
+            ("all_alerts", |s| s.all_alerts()),
+            ("get_alert", |s| s.get_alert("a1").into_iter().collect()),
+        ];
+        for (name, read) in readers {
+            for (old, new) in [("notice", TICKET_ALERT_KIND), (TICKET_ALERT_KIND, "notice")] {
+                let kinds = || -> Vec<String> { read(s).into_iter().map(|a| a.kind).collect() };
+                s.push_alert(&alert("a1", old, 1)).unwrap();
+                assert_eq!(kinds(), [old], "{name} before {old} -> {new}");
+
+                *s.alert_between_reads.lock().unwrap() = Some(alert("a1", new, 1));
+                assert_eq!(kinds(), [old], "{name} during {old} -> {new}");
+                // Only that read can have taken the queued change and committed it.
+                assert!(s.alert_between_reads.lock().unwrap().is_none(), "{name}");
+                assert_eq!(kinds(), [new], "{name} after {old} -> {new}");
             }
-        });
+        }
     }
 }
