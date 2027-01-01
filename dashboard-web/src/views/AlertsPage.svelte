@@ -46,6 +46,7 @@
 
   let alerts = $state<Alert[]>([]);
   let loading = $state(true);
+  let canMarkAll = $state(false);
   let err = $state<string | null>(null);
   let seq = 0;
 
@@ -53,7 +54,7 @@
     const my = ++seq;
     loading = true;
     err = null;
-    const r = await api<{ alerts?: Alert[] }>("/api/alerts?limit=100");
+    const r = await api<{ alerts?: Alert[]; can_mark_all?: boolean }>("/api/alerts?limit=100");
     if (my !== seq) return;
     loading = false;
     if (!r.ok) {
@@ -61,6 +62,7 @@
       return;
     }
     alerts = r.body.alerts || [];
+    canMarkAll = r.body.can_mark_all ?? (alerts.length >= 100 || alerts.some(canMark));
   }
 
   onMount(() => {
@@ -93,7 +95,6 @@
     return !a.read && (a.can_acknowledge ?? a.kind !== "ticket_category_unconfirmed");
   }
 
-  const hasActionable = $derived(alerts.some(canMark));
 </script>
 
 <div class="space-y-4">
@@ -118,7 +119,7 @@
         type="button"
         size="sm"
         variant="secondary"
-        disabled={loading || !hasActionable}
+        disabled={loading || !canMarkAll}
         onclick={() => void acknowledge()}
       >
         <CheckCheck class="h-3.5 w-3.5" />

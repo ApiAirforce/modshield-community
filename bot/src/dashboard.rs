@@ -177,6 +177,8 @@ fn effective_slide_remaining(st: &AppState, account_id: &str) -> i64 {
 
 #[derive(Clone)]
 struct AppState {
+    #[cfg(test)]
+    alert_origin: Option<String>,
     store: Arc<RedbStore>,
     config: Arc<BotConfig>,
     /// Discord bot token — Discord API calls (guild list on OAuth login).
@@ -545,6 +547,8 @@ pub async fn serve(
         });
     }
     let state = AppState {
+        #[cfg(test)]
+        alert_origin: None,
         store,
         config: config.clone(),
         bot_token,
@@ -2906,12 +2910,9 @@ async fn list_alerts(
         .clamp(1, 200);
     let scopes = alert_scopes_for_session(&st, &s);
     let alerts = st.store.list_alerts_for_scopes(&scopes, limit);
-    let pending = alerts
-        .iter()
-        .filter(|a| !a.read && a.kind == "ticket_category_unconfirmed")
-        .map(|a| a.scope.clone())
-        .collect();
-    let verified = live_alert_managers(&st, &s, pending).await;
+    let unread = st.store.scoped_unread(&scopes);
+    let verified = live_alert_managers(&st, &s, pending_ticket_scopes(&unread)).await;
+    let can_mark_all = unread.iter().any(|a| can_ack_alert(&st, &s, a, &verified));
     let alerts: Vec<_> = alerts
         .into_iter()
         .map(|alert| {
@@ -2921,7 +2922,9 @@ async fn list_alerts(
             item
         })
         .collect();
-    Ok(Json(json!({ "alerts": alerts, "scopes": scopes })))
+    Ok(Json(
+        json!({ "alerts": alerts, "scopes": scopes, "can_mark_all": can_mark_all }),
+    ))
 }
 
 async fn alerts_unread_count(State(st): State<AppState>, headers: HeaderMap) -> ApiResult {
@@ -2948,18 +2951,35 @@ fn discord_can_manage(guild: &str, user: &str, server: &Value, member: &Value) -
     else {
         return false;
     };
+    // A communication timeout suspends Manage Server, but not ownership
+    // or Administrator. Fail closed on malformed timeout timestamps.
+    let timed_out = match &member["communication_disabled_until"] {
+        Value::Null => false,
+        Value::String(until) => chrono::DateTime::parse_from_rfc3339(until)
+            .map_or(true, |expiry| expiry > chrono::Utc::now()),
+        _ => true,
+    };
     roles.iter().any(|role| {
         let Some(id) = role["id"].as_str() else {
             return false;
         };
         let applies = id == guild || assigned.iter().any(|r| r.as_str() == Some(id));
-        let mask = MANAGE_GUILD | serenity::all::Permissions::ADMINISTRATOR.bits();
+        let mask = serenity::all::Permissions::ADMINISTRATOR.bits()
+            | if timed_out { 0 } else { MANAGE_GUILD };
         applies
             && role["permissions"]
                 .as_str()
                 .and_then(|p| p.parse::<u64>().ok())
                 .is_some_and(|p| p & mask != 0)
     })
+}
+
+fn pending_ticket_scopes(unread: &[Alert]) -> std::collections::BTreeSet<String> {
+    unread
+        .iter()
+        .filter(|a| a.kind == "ticket_category_unconfirmed")
+        .map(|a| a.scope.clone())
+        .collect()
 }
 
 fn team_can_ack(st: &AppState, session: &Session, guild: &str) -> bool {
@@ -2978,7 +2998,8 @@ async fn live_alert_managers(
     session: &Session,
     scopes: std::collections::BTreeSet<String>,
 ) -> HashMap<String, String> {
-    let mut verified = HashMap::new();
+    use futures_util::{stream, StreamExt};
+    let verified = HashMap::new();
     if scopes.is_empty() || st.bot_token.is_empty() {
         return verified;
     }
@@ -2997,36 +3018,49 @@ async fn live_alert_managers(
         return verified;
     }
     let auth = format!("Bot {}", st.bot_token);
-    let lookup = async {
-        for scope in scopes {
-            let Some(guild) = scope.strip_prefix("guild:") else {
-                continue;
-            };
-            if !session.manages(guild)
-                || team_can_ack(st, session, guild)
-                || !guild.parse::<u64>().is_ok_and(|id| id > 0)
-            {
-                continue;
-            }
-            let path = format!("/guilds/{guild}");
-            let Some(server) = discord_get(&st.http, &path, &auth).await else {
-                continue;
-            };
-            for user in &users {
-                let Some(member) =
-                    discord_get(&st.http, &format!("{path}/members/{user}"), &auth).await
-                else {
-                    continue;
-                };
-                if discord_can_manage(guild, user, &server, &member) {
-                    verified.insert(guild.to_string(), user.to_string());
-                    break;
+    let origin = DISCORD_API;
+    #[cfg(test)]
+    let origin = st.alert_origin.as_deref().unwrap_or(origin);
+    let candidates: Vec<_> = scopes
+        .into_iter()
+        .filter_map(|scope| {
+            let guild = scope.strip_prefix("guild:")?;
+            (session.manages(guild)
+                && !team_can_ack(st, session, guild)
+                && guild.parse::<u64>().is_ok_and(|id| id > 0))
+            .then(|| guild.to_owned())
+        })
+        .collect();
+    let lookups = stream::iter(candidates).map(|guild| {
+        let auth = &auth;
+        let users = &users;
+        async move {
+            let lookup = async {
+                let path = format!("{origin}/guilds/{guild}");
+                let server = discord_get_url(&st.http, &path, auth).await?;
+                for user in users {
+                    let Some(member) =
+                        discord_get_url(&st.http, &format!("{path}/members/{user}"), auth).await
+                    else {
+                        continue;
+                    };
+                    if discord_can_manage(&guild, user, &server, &member) {
+                        return Some(user.to_string());
+                    }
                 }
-            }
+                None
+            };
+            let uid = tokio::time::timeout(std::time::Duration::from_secs(3), lookup)
+                .await
+                .ok()??;
+            Some((guild, uid))
         }
-    };
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), lookup).await;
-    verified
+    });
+    lookups
+        .buffer_unordered(4)
+        .filter_map(std::future::ready)
+        .collect()
+        .await
 }
 
 fn can_ack_alert(
@@ -3081,7 +3115,12 @@ async fn alert_mark_read(
 async fn alerts_read_all(State(st): State<AppState>, headers: HeaderMap) -> ApiResult {
     let s = require_session(&st, &headers)?;
     let scopes = alert_scopes_for_session(&st, &s);
-    let verified = live_alert_managers(&st, &s, st.store.unread_ticket_scopes(&scopes)).await;
+    let verified = live_alert_managers(
+        &st,
+        &s,
+        pending_ticket_scopes(&st.store.scoped_unread(&scopes)),
+    )
+    .await;
     let current = require_session(&st, &headers)?;
     if current.account_id != s.account_id {
         return Err(deny(StatusCode::FORBIDDEN, "session changed"));
@@ -8759,8 +8798,12 @@ async fn discord_all_guilds(http: &reqwest::Client, auth: &str) -> Vec<Value> {
 }
 
 async fn discord_get(http: &reqwest::Client, path: &str, auth: &str) -> Option<Value> {
+    discord_get_url(http, &format!("{DISCORD_API}{path}"), auth).await
+}
+
+async fn discord_get_url(http: &reqwest::Client, url: &str, auth: &str) -> Option<Value> {
     let res = http
-        .get(format!("{DISCORD_API}{path}"))
+        .get(url)
         .header(header::AUTHORIZATION, auth)
         // Discord (via Cloudflare) rejects empty/missing User-Agent with 403.
         .header(
@@ -8819,6 +8862,8 @@ mod tests {
         ));
         let client = reqwest::Client::new();
         let state = AppState {
+            #[cfg(test)]
+            alert_origin: None,
             store: Arc::new(RedbStore::open(db_path.to_str().unwrap()).unwrap()),
             config: Arc::new(BotConfig::default()),
             bot_token: String::new(),
@@ -9022,6 +9067,23 @@ mod tests {
     }
 
     #[test]
+    fn ticket_ack_respects_discord_timeouts() {
+        let server = json!({"id":"1","owner_id":"42","roles":[
+            {"id":"7","permissions":"32"},{"id":"8","permissions":"8"}]});
+        for (user, role, time, allowed) in [
+            ("73", "7", "2999-01-01T10:00:00Z", false),
+            ("73", "7", "2001-01-01T10:00:00Z", true),
+            ("73", "7", "malformed", false),
+            ("73", "8", "2999-01-01T10:00:00Z", true),
+            ("42", "7", "2999-01-01T10:00:00Z", true),
+        ] {
+            let member =
+                json!({"user":{"id":user},"roles":[role],"communication_disabled_until":time});
+            assert_eq!(discord_can_manage("1", user, &server, &member), allowed);
+        }
+    }
+
+    #[test]
     fn ticket_ack_checks_current_discord_identity_and_roles() {
         let server = json!({"id":"1","owner_id":"42","roles":[
             {"id":"1","permissions":"0"}, {"id":"7","permissions":"32"},
@@ -9057,7 +9119,40 @@ mod tests {
 
     #[tokio::test]
     async fn only_moderators_can_acknowledge_shared_ticket_alerts() {
-        let (st, path) = test_dashboard_state();
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (mut st, path) = test_dashboard_state();
+        let authority = Arc::new(AtomicBool::new(true));
+        let roles = authority.clone();
+        let router = axum::Router::new()
+            .route(
+                "/guilds/999123",
+                get(|| async {
+                    Json(json!({"id":"999123","roles":[{"id":"7","permissions":"32"}]}))
+                }),
+            )
+            .route(
+                "/guilds/999123/members/73",
+                get(move || {
+                    let assigned = roles.load(Ordering::SeqCst);
+                    async move {
+                        let roles = if assigned { vec!["7"] } else { vec![] };
+                        Json(json!({"user":{"id":"73"}, "roles":roles}))
+                    }
+                }),
+            )
+            .route(
+                "/guilds/123",
+                get(|| async { std::future::pending::<String>().await }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        st.alert_origin = Some(format!("http://{}", listener.local_addr().unwrap()));
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        st.bot_token = "test-only".into();
+        let account: Account = serde_json::from_value(json!({
+            "id":"a","identities":[{"provider":"discord","provider_user_id":"73"}]
+        }))
+        .unwrap();
+        st.store.save_account(&account).unwrap();
         let s = Session {
             account_id: "a".into(),
             display_name: "u".into(),
@@ -9110,7 +9205,18 @@ mod tests {
         st.store.push_alert(&alert).unwrap();
         let scopes = alert_scopes_for_session(&st, &s);
         assert!(scopes.contains(&alert.scope));
-        // A session snapshot still claims Manage Server after it was revoked.
+        // A non-responsive guild must not consume the healthy guild's deadline.
+        let mut two = s.clone();
+        two.guilds.push(GuildInfo {
+            id: "123".into(),
+            name: "slow".into(),
+            icon: None,
+        });
+        let live =
+            live_alert_managers(&st, &two, ["guild:123".into(), alert.scope.clone()].into()).await;
+        assert_eq!(live.get("999123").map(String::as_str), Some("73"));
+        assert!(!live.contains_key("123"));
+        // Keep this session and its team role fixed across Discord revocation.
         assert!(s.manages("999123"));
         put_session(&st, "alert-check", s.clone());
         let mut headers = HeaderMap::new();
@@ -9120,11 +9226,40 @@ mod tests {
         let all = || alerts_read_all(State(st.clone()), headers.clone());
         assert_eq!(
             list().await.unwrap().0["alerts"][0]["can_acknowledge"],
+            true
+        );
+        assert_eq!(one().await.unwrap().0["ok"], true);
+        st.store.mark_alert_read("shared", false).unwrap();
+        assert_eq!(all().await.unwrap().0["marked"], 1);
+        st.store.mark_alert_read("shared", false).unwrap();
+        authority.store(false, Ordering::SeqCst);
+        assert_eq!(
+            list().await.unwrap().0["alerts"][0]["can_acknowledge"],
             false
         );
         assert_eq!(one().await.unwrap_err().0, StatusCode::FORBIDDEN);
         assert_eq!(all().await.unwrap().0["marked"], 0);
+        assert_eq!(list().await.unwrap().0["can_mark_all"], false);
+        let mut older = alert.clone();
+        older.id = "older".into();
+        older.kind = "notice".into();
+        older.created_unix = 1;
+        st.store.push_alert(&older).unwrap();
+        let head = list_alerts(
+            State(st.clone()),
+            headers.clone(),
+            Query(HashMap::from([("limit".into(), "1".into())])),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(head["alerts"].as_array().unwrap().len(), 1);
+        assert_eq!(head["alerts"][0]["can_acknowledge"], false);
+        assert_eq!(head["can_mark_all"], true);
+        assert_eq!(all().await.unwrap().0["marked"], 1);
+        assert!(st.store.get_alert("older").unwrap().read);
         assert!(!st.store.get_alert("shared").unwrap().read);
+        server.abort();
         st.store
             .set_member_role("ops", "a", TeamRole::Moderator)
             .unwrap();

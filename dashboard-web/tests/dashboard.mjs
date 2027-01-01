@@ -45,6 +45,7 @@ let loggedIn = false;
 let saved;
 const assets = new Map();
 
+let olderUnread = false;
 const protectedAlert = {
   id:"ticket", title:"Check ticket placement", scope:"guild:123",
   kind:"ticket_category_unconfirmed", can_acknowledge:true, severity:"warn", created_unix:1, read:false,
@@ -78,13 +79,14 @@ async function respond(route) {
     return send({});
   }
   if (path === "/api/alerts/unread-count") return send({unread:2});
-  if (path === "/api/alerts") return send({alerts:[protectedAlert, ordinaryAlert]});
+  if (path === "/api/alerts") return send({alerts:[protectedAlert, ordinaryAlert], can_mark_all:olderUnread || !ordinaryAlert.read || protectedAlert.can_acknowledge});
   if (path === "/api/alerts/ticket/read" && request.method() === "POST") {
     protectedAlert.can_acknowledge = false;
     return send({error:"You cannot acknowledge this alert"}, 403);
   }
   if (path === "/api/alerts/read-all" && request.method() === "POST") {
     ordinaryAlert.read = true;
+    olderUnread = false;
     return send({marked:1});
   }
   if (path === "/api/teams") return send([{...team, server_count:1, member_count:1}]);
@@ -275,6 +277,15 @@ try {
   await pending.first().waitFor({state:"detached"});
   assert.equal(await pending.count(), 0);
   assert.equal(await markAll.isDisabled(), true);
+  olderUnread = true;
+  await page.getByRole("button",{name:"Refresh",exact:true}).click();
+  await markAll.click();
+  await page.waitForFunction(() => {
+    const buttons = [...document.querySelectorAll("button")];
+    const named = text => buttons.find(b => b.textContent.trim() === text);
+    return named("Mark all read")?.disabled && named("Refresh")?.disabled === false;
+  });
+  assert.equal(olderUnread,false);
   assert.match(await page.getByText("Check ticket placement",{exact:true}).locator("xpath=ancestor::li[1]").innerText(), /unread/i);
   await nav("Servers");
   await heading("Servers");

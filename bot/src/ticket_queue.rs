@@ -112,6 +112,9 @@ struct Slot {
     /// Staff was already warned in-channel that automatic routing could not
     /// confirm a category move; cleared once placement/status succeeds again.
     reconciliation_notified: bool,
+    /// Exact category of a confirmed repair whose database commit failed.
+    /// Any fresh edit invalidates this evidence before the request leaves.
+    pending_clear: Option<ChannelId>,
 }
 
 impl Slot {
@@ -252,6 +255,7 @@ fn set_reconciliation_notified(channel: u64, notified: bool) {
             slots.entry(channel).or_default().reconciliation_notified = true;
         } else if let Some(slot) = slots.get_mut(&channel) {
             slot.reconciliation_notified = false;
+            slot.pending_clear = None;
         }
     });
 }
@@ -688,6 +692,11 @@ async fn set_parent(
     channel: ChannelId,
     parent: Option<ChannelId>,
 ) -> Result<(), ApplyError> {
+    with_slots(|slots| {
+        if let Some(slot) = slots.get_mut(&channel.get()) {
+            slot.pending_clear = None;
+        }
+    });
     let edit = EditChannel::new().category(parent);
     let Err(e) = channel.edit(http, edit).await else {
         return Ok(());
@@ -711,8 +720,11 @@ async fn set_parent(
 
 enum Placement {
     Skipped,
-    AlreadyThere,
-    Moved { previous: Option<ChannelId> },
+    AlreadyThere(ChannelId),
+    Moved {
+        previous: Option<ChannelId>,
+        target: ChannelId,
+    },
 }
 
 /// Put the channel into the category for `status` when one applies and it
@@ -731,10 +743,13 @@ async fn place(
     let target = validate_category(http, guild_id, &target).await?;
     let parent = current_parent(http, guild_id, channel).await?;
     if parent == Some(target) {
-        return Ok(Placement::AlreadyThere);
+        return Ok(Placement::AlreadyThere(target));
     }
     set_parent(http, guild_id, channel, Some(target)).await?;
-    Ok(Placement::Moved { previous: parent })
+    Ok(Placement::Moved {
+        previous: parent,
+        target,
+    })
 }
 
 /// Move (if configured) and persist `status`. Caller holds the channel guard.
@@ -769,7 +784,7 @@ async fn apply_status(
         state.save(store)
     };
     if let Err(e) = saved {
-        if let Placement::Moved { previous } = placement {
+        if let Placement::Moved { previous, .. } = placement {
             // Keep channel placement and stored state in agreement.
             if let Err(ApplyError::Failed(back) | ApplyError::NeedsReconciliation(back)) =
                 set_parent(http, guild_id, channel, previous).await
@@ -1090,7 +1105,13 @@ async fn run_command(
                     "Ticket is already **{}**. No category applies, so placement was not checked.",
                     target.label()
                 ),
-                Ok(Placement::AlreadyThere) => {
+                Ok(Placement::AlreadyThere(parent))
+                    if !with_slots(|slots| {
+                        slots
+                            .get(&channel.get())
+                            .is_some_and(|slot| slot.pending_clear == Some(parent))
+                    }) =>
+                {
                     if reconciliation_notified(channel.get())
                         || store.ticket_alert_active(channel.get())
                     {
@@ -1099,8 +1120,13 @@ async fn run_command(
                         format!("Ticket is already **{}**.", target.label())
                     }
                 }
-                Ok(Placement::Moved { .. }) => {
+                // Retry a failed database clear only with proof of the earlier
+                // confirmed PATCH to this exact category under the channel guard.
+                Ok(Placement::Moved { target: parent, .. } | Placement::AlreadyThere(parent)) => {
                     if let Err(e) = clear_incident(store, channel.get()) {
+                        with_slots(|slots| {
+                            slots.entry(channel.get()).or_default().pending_clear = Some(parent)
+                        });
                         eprintln!("ticket queue: failed to clear incident for {channel}: {e}");
                         "Category confirmed, but the alert state could not be saved. Please run the command again.".to_string()
                     } else {
@@ -2296,13 +2322,7 @@ mod tests {
         save_state(s, "1", ch, 42, QueueStatus::WaitingTeam);
         let discord = MovingDiscord::start(
             ch,
-            &[
-                Edit::Unknown,
-                Edit::LostAck,
-                Edit::LostAck,
-                Edit::LostAck,
-                Edit::LostAck,
-            ],
+            &[Edit::Unknown, Edit::LostAck, Edit::LostAck, Edit::LostAck],
         )
         .await;
         discord.ticket.lock().unwrap().reject_messages = true;
@@ -2365,8 +2385,8 @@ mod tests {
         assert!(reconciliation_notified(ch));
         assert_eq!(discord.ticket.lock().unwrap().parent, "9002");
         moving_cfg().save_for_guild(s, "1").unwrap();
+        discord.ticket.lock().unwrap().parent = "9001".into();
         for (id, fail) in [(773, true), (774, false)] {
-            discord.ticket.lock().unwrap().parent = "9001".into();
             message.id = serenity::all::MessageId::new(id);
             s.fail_next_commit
                 .store(fail, std::sync::atomic::Ordering::SeqCst);
@@ -2382,6 +2402,12 @@ mod tests {
             assert_eq!(s.ticket_alert_active(ch), fail);
             assert_eq!(reconciliation_notified(ch), fail);
             let t = discord.ticket.lock().unwrap();
+            assert_eq!(t.parent, "9002");
+            assert_eq!(
+                t.moves.len(),
+                4,
+                "retry only completes the failed database write"
+            );
             assert_eq!(
                 t.answers.last().unwrap().contains("could not be saved"),
                 fail
