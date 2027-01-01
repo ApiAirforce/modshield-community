@@ -46,6 +46,7 @@ let saved;
 const assets = new Map();
 
 let olderUnread = false;
+let paginated = false;
 const protectedAlert = {
   id:"ticket", title:"Check ticket placement", scope:"guild:123",
   kind:"ticket_category_unconfirmed", can_acknowledge:true, severity:"warn", created_unix:1, read:false,
@@ -79,6 +80,13 @@ async function respond(route) {
     return send({});
   }
   if (path === "/api/alerts/unread-count") return send({unread:2});
+  if (path === "/api/alerts" && paginated) {
+    const scoped = url.searchParams.get("guild") === "999123";
+    const second = url.searchParams.get("offset") === "100";
+    const rows = second ? [protectedAlert] : Array.from({length:100}, (_,i) => ({...ordinaryAlert, id:"notice-" + i}));
+    return send({alerts:scoped ? rows : [], scopes:["guild:100","guild:999123"], verification_pending:!scoped,
+      has_more:scoped && !second, can_mark_all:false});
+  }
   if (path === "/api/alerts") return send({alerts:[protectedAlert, ordinaryAlert], can_mark_all:olderUnread || !ordinaryAlert.read || protectedAlert.can_acknowledge});
   if (path === "/api/alerts/ticket/read" && request.method() === "POST") {
     if (protectedAlert.can_retry_check) {
@@ -294,8 +302,17 @@ try {
   const retryCheck = page.getByRole("button",{name:"Verify access and mark read",exact:true});
   assert.equal(await retryCheck.count(),0);
   assert.match(await page.getByText("Check ticket placement",{exact:true}).locator("xpath=ancestor::li[1]").innerText(), /unread/i);
+  paginated = true;
   protectedAlert.can_retry_check = true;
   await page.getByRole("button",{name:"Refresh",exact:true}).click();
+  await page.getByText(/Select a server to check it separately/).waitFor();
+  await page.getByRole("combobox",{name:"Server",exact:true}).selectOption("999123");
+  const nextAlerts = page.getByRole("button",{name:"Older alerts",exact:true});
+  await nextAlerts.click();
+  await retryCheck.waitFor();
+  await page.getByRole("button",{name:"Newer alerts",exact:true}).click();
+  await retryCheck.waitFor({state:"detached"});
+  await nextAlerts.click();
   await retryCheck.waitFor();
   const priorViewport = page.viewportSize();
   await page.setViewportSize({width:320,height:710});
@@ -310,6 +327,7 @@ try {
   await retryCheck.click();
   await retryCheck.waitFor({state:"detached"});
   assert.equal(protectedAlert.read,true);
+  paginated = false;
   await page.setViewportSize(priorViewport);
   await nav("Servers");
   await heading("Servers");

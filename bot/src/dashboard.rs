@@ -2908,15 +2908,37 @@ async fn list_alerts(
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(50)
         .clamp(1, 200);
-    let scopes = alert_scopes_for_session(&st, &s);
-    let alerts = st.store.list_alerts_for_scopes(&scopes, limit);
-    let unread = st.store.scoped_unread(&scopes);
-    let verified = live_alert_managers(&st, &s, pending_ticket_scopes(&unread)).await;
-    let can_mark_all = unread.iter().any(|a| can_ack_alert(&st, &s, a, &verified));
+    let offset = q
+        .get("offset")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(0);
+    // A selected server gets a separate verification budget, even if it is
+    // beyond the deadline of the multi-server lookup. Only existing scopes
+    // are eligible, and a filter never grants access.
+    let requested = q.get("guild").map(|id| format!("guild:{id}"));
+    let mut candidates = alert_scopes_for_session(&st, &s);
+    if let Some(selected) = &requested {
+        candidates.retain(|scope| scope == selected);
+    }
+    let alerts = st.store.scoped_alerts(&candidates);
+    let verified = live_alert_managers(&st, &s, pending_ticket_scopes(&alerts)).await;
+    let current = require_session(&st, &headers)?;
+    if current.account_id != s.account_id {
+        return Err(deny(StatusCode::FORBIDDEN, "session changed"));
+    }
+    let scopes = alert_scopes_for_session(&st, &current);
+    let alerts = visible_alerts(&st, &current, &scopes, alerts, &verified);
+    let can_mark_all = requested.is_none()
+        && alerts
+            .iter()
+            .any(|a| !a.read && can_ack_alert(&st, &current, a, &verified));
+    let has_more = alerts.len() > offset.saturating_add(limit);
     let alerts: Vec<_> = alerts
         .into_iter()
+        .skip(offset)
+        .take(limit)
         .map(|alert| {
-            let allowed = !alert.read && can_ack_alert(&st, &s, &alert, &verified);
+            let allowed = !alert.read && can_ack_alert(&st, &current, &alert, &verified);
             let retry = !allowed
                 && !alert.read
                 && alert.kind == "ticket_category_unconfirmed"
@@ -2931,15 +2953,56 @@ async fn list_alerts(
         })
         .collect();
     Ok(Json(
-        json!({ "alerts": alerts, "scopes": scopes, "can_mark_all": can_mark_all }),
+        json!({ "alerts": alerts, "scopes": scopes, "can_mark_all": can_mark_all, "has_more": has_more, "verification_pending": !verified.pending.is_empty() }),
     ))
 }
 
 async fn alerts_unread_count(State(st): State<AppState>, headers: HeaderMap) -> ApiResult {
     let s = require_session(&st, &headers)?;
     let scopes = alert_scopes_for_session(&st, &s);
-    let n = st.store.count_unread_for_scopes(&scopes);
+    let unread = st.store.scoped_unread(&scopes);
+    let verified = live_alert_managers(&st, &s, pending_ticket_scopes(&unread)).await;
+    let current = require_session(&st, &headers)?;
+    if current.account_id != s.account_id {
+        return Err(deny(StatusCode::FORBIDDEN, "session changed"));
+    }
+    let scopes = alert_scopes_for_session(&st, &current);
+    let n = visible_alerts(&st, &current, &scopes, unread, &verified).len();
     Ok(Json(json!({ "unread": n })))
+}
+
+// Never serialize a ticket channel or count its warning based only on the
+// OAuth snapshot. Team viewers retain read access without gaining write access.
+fn visible_alerts(
+    st: &AppState,
+    session: &Session,
+    scopes: &[String],
+    alerts: Vec<Alert>,
+    verified: &AlertAuthority,
+) -> Vec<Alert> {
+    let mut access = HashMap::new();
+    let allowed: std::collections::HashSet<_> = scopes.iter().map(String::as_str).collect();
+    alerts
+        .into_iter()
+        .filter(|a| {
+            if !allowed.contains(a.scope.as_str()) {
+                return false;
+            }
+            if a.kind != "ticket_category_unconfirmed" {
+                return true;
+            }
+            let Some(guild) = a.scope.strip_prefix("guild:") else {
+                return false;
+            };
+            *access.entry(guild.to_owned()).or_insert_with(|| {
+                st.store
+                    .team_for_guild(guild)
+                    .and_then(|claim| st.store.member_role(&claim.team_id, &session.account_id))
+                    .is_some()
+                    || can_ack_alert(st, session, a, verified)
+            })
+        })
+        .collect()
 }
 
 // A Discord OAuth guild list is only a way to narrow the lookup. A ticket
@@ -9348,6 +9411,36 @@ mod tests {
         assert_eq!(inbox["alerts"][0]["can_acknowledge"], false);
         assert_eq!(inbox["alerts"][0]["can_retry_check"], true);
         assert_eq!(inbox["can_mark_all"], false);
+        // The global list has more than a page of newer messages. A scoped
+        // lookup must still reach a healthy server, even without a team role.
+        for i in 0..101 {
+            let mut item = alert.clone();
+            item.id = format!("new-{i}");
+            item.created_unix = 10 + i;
+            item.read = true;
+            item.kind = "notice".into();
+            st.store.push_alert(&item).unwrap();
+        }
+        st.store.remove_member("ops", "a").unwrap();
+        let page = |offset: &str| {
+            list_alerts(
+                State(st.clone()),
+                slow_headers.clone(),
+                Query(HashMap::from([
+                    ("guild".into(), "999123".into()),
+                    ("offset".into(), offset.to_owned()),
+                    ("limit".into(), "100".into()),
+                ])),
+            )
+        };
+        let latest = page("0").await.unwrap().0;
+        assert_eq!(latest["has_more"], true);
+        assert_eq!(latest["alerts"].as_array().unwrap().len(), 100);
+        let older = page("100").await.unwrap().0;
+        assert_eq!(older["has_more"], false);
+        assert_eq!(older["alerts"][1]["id"], "shared");
+        assert_eq!(older["alerts"][1]["can_acknowledge"], true);
+        assert_eq!(older["can_mark_all"], false);
         let scoped = alert_mark_read(State(st.clone()), slow_headers, Path("shared".into()))
             .await
             .unwrap()
@@ -9356,6 +9449,56 @@ mod tests {
         assert!(st.store.get_alert("shared").unwrap().read);
         assert!(!st.store.get_alert("slow-100").unwrap().read);
         st.store.mark_alert_read("shared", false).unwrap();
+        put_session(&st, "revoked", s.clone());
+        // Use the ordinary session for the rest of the access checks. Move
+        // the fixture warning ahead of the read-only pagination fixtures.
+        let mut alert = alert;
+        alert.created_unix = 300;
+        st.store.push_alert(&alert).unwrap();
+        let mut headers_for_test = HeaderMap::new();
+        headers_for_test.insert(header::COOKIE, "session=revoked".parse().unwrap());
+        let revoked = || {
+            list_alerts(
+                State(st.clone()),
+                headers_for_test.clone(),
+                Query(HashMap::from([("limit".into(), "200".into())])),
+            )
+        };
+        // Removing the team role leaves only live Discord rights. A stale
+        // session, timeout or lost membership cannot expose even a read alert.
+        let count = || alerts_unread_count(State(st.clone()), headers_for_test.clone());
+        assert_eq!(count().await.unwrap().0["unread"], 1);
+        for code in [404, 503, 200] {
+            http_status.store(code, Ordering::SeqCst);
+            authority.store(false, Ordering::SeqCst);
+            assert_eq!(count().await.unwrap().0["unread"], 0);
+            for read in [false, true] {
+                st.store.mark_alert_read("shared", read).unwrap();
+                let result = revoked().await.unwrap().0;
+                assert!(!result["alerts"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|a| a["id"] == "shared"));
+                assert_eq!(result["can_mark_all"], false);
+            }
+            st.store.mark_alert_read("shared", false).unwrap();
+        }
+        st.store
+            .add_member(&crate::store::TeamMember {
+                team_id: "ops".into(),
+                account_id: s.account_id.clone(),
+                role: TeamRole::Viewer,
+                added_unix: 2,
+                added_by: "owner".into(),
+            })
+            .unwrap();
+        assert_eq!(count().await.unwrap().0["unread"], 1);
+        assert_eq!(
+            revoked().await.unwrap().0["alerts"][0]["can_acknowledge"],
+            false
+        );
+        authority.store(true, Ordering::SeqCst);
         // Keep this session and its team role fixed across Discord revocation.
         assert!(s.manages("999123"));
         put_session(&st, "alert-check", s.clone());

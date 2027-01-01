@@ -1438,6 +1438,8 @@ impl RedbStore {
             if ticket.status == TicketStatus::Closed {
                 if let Ok(ch) = ticket.channel_id.trim().parse::<u64>() {
                     let mut cfg = w.open_table(CONFIG).map_err(|e| e.to_string())?;
+                    cfg.remove(Self::moving_key(ch).as_str())
+                        .map_err(|e| e.to_string())?;
                     cfg.remove(Self::incident_key(ch).as_str())
                         .map_err(|e| e.to_string())?;
                 }
@@ -3363,6 +3365,48 @@ impl RedbStore {
 
     // ── alerts (operator / account / guild inbox) ────────────────────────────
 
+    fn moving_key(channel: u64) -> String {
+        format!("ticket_pending_parents:{channel}")
+    }
+
+    /// The caller holds the channel lifecycle guard. Write the intent before
+    /// sending the PATCH, so cancellation or restart cannot forget a late edit.
+    /// No transaction spans the network request. Zero means no parent.
+    pub(crate) fn ticket_edits(
+        &self,
+        channel: u64,
+    ) -> Result<std::collections::BTreeSet<u64>, String> {
+        let r = self.db.begin_read().map_err(|e| e.to_string())?;
+        let cfg = r.open_table(CONFIG).map_err(|e| e.to_string())?;
+        let value = cfg
+            .get(Self::moving_key(channel).as_str())
+            .map_err(|e| e.to_string())?;
+        match value {
+            Some(raw) => serde_json::from_str(raw.value()).map_err(|e| e.to_string()),
+            None => Ok(Default::default()),
+        }
+    }
+
+    pub(crate) fn save_ticket_edits(
+        &self,
+        channel: u64,
+        pending: &std::collections::BTreeSet<u64>,
+    ) -> Result<(), String> {
+        let w = self.db.begin_write().map_err(|e| e.to_string())?;
+        {
+            let key = Self::moving_key(channel);
+            let mut cfg = w.open_table(CONFIG).map_err(|e| e.to_string())?;
+            if pending.is_empty() {
+                cfg.remove(key.as_str()).map_err(|e| e.to_string())?;
+            } else {
+                let targets = serde_json::to_string(pending).map_err(|e| e.to_string())?;
+                cfg.insert(key.as_str(), targets.as_str())
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        w.commit().map_err(|e| e.to_string())
+    }
+
     fn incident_key(channel: u64) -> String {
         format!("ticket_reconciliation:{channel}")
     }
@@ -3423,6 +3467,8 @@ impl RedbStore {
                 cfg.insert(key.as_str(), json.as_str())
                     .map_err(|e| e.to_string())?;
             }
+            cfg.remove(Self::moving_key(channel).as_str())
+                .map_err(|e| e.to_string())?;
             cfg.remove(Self::incident_key(channel).as_str())
                 .map_err(|e| e.to_string())?;
         }
@@ -3469,25 +3515,28 @@ impl RedbStore {
         v
     }
 
-    /// Alerts whose scope is in `scopes` (exact match).
-    pub fn list_alerts_for_scopes(&self, scopes: &[String], limit: usize) -> Vec<Alert> {
+    /// Return all candidates. Authorization must precede pagination so
+    /// hidden alerts cannot push visible rows off the page or leak counts.
+    pub(crate) fn scoped_alerts(&self, scopes: &[String]) -> Vec<Alert> {
         let set: std::collections::HashSet<&str> = scopes.iter().map(|s| s.as_str()).collect();
         let mut v: Vec<Alert> = self
             .all_values::<Alert>(ALERTS)
             .into_iter()
             .filter(|a| set.contains(a.scope.as_str()))
             .collect();
-        v.sort_by_key(|x| Reverse(x.created_unix));
-        v.truncate(limit.clamp(1, 500));
+        v.sort_by(|a, b| {
+            b.created_unix
+                .cmp(&a.created_unix)
+                .then_with(|| a.id.cmp(&b.id))
+        });
         v
     }
 
-    pub fn count_unread_for_scopes(&self, scopes: &[String]) -> u32 {
-        let set: std::collections::HashSet<&str> = scopes.iter().map(|s| s.as_str()).collect();
-        self.all_values::<Alert>(ALERTS)
-            .into_iter()
-            .filter(|a| !a.read && set.contains(a.scope.as_str()))
-            .count() as u32
+    #[cfg(test)]
+    pub fn list_alerts_for_scopes(&self, scopes: &[String], limit: usize) -> Vec<Alert> {
+        let mut v = self.scoped_alerts(scopes);
+        v.truncate(limit.clamp(1, 500));
+        v
     }
 
     pub fn mark_alert_read(&self, id: &str, read: bool) -> Result<(), String> {

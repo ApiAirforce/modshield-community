@@ -681,60 +681,66 @@ impl std::fmt::Display for ApplyError {
     }
 }
 
-/// Set the channel's parent category. When the answer leaves open whether
-/// Discord applied the edit, the channel is read back; any outcome other than
-/// confirming the target category requires reconciliation because an in-flight
-/// PATCH can still take effect after a stale read. Caller holds the channel
-/// guard.
+/// A successful PATCH only confirms that edit. A conflicting, unobserved
+/// earlier PATCH can still arrive. Keep its target until we see that move
+/// land or a confirmed move to the same target makes it non-conflicting.
 async fn set_parent(
     http: &Http,
+    store: &RedbStore,
     guild_id: GuildId,
     channel: ChannelId,
+    previous: Option<ChannelId>,
     parent: Option<ChannelId>,
 ) -> Result<(), ApplyError> {
+    let ch = channel.get();
     with_slots(|slots| {
-        if let Some(slot) = slots.get_mut(&channel.get()) {
+        if let Some(slot) = slots.get_mut(&ch) {
             slot.pending_clear = None;
         }
     });
+    let target = parent.map_or(0, |id| id.get());
+    let mut pending = store.ticket_edits(ch)?;
+    let mut journal = pending.clone();
+    journal.insert(target);
+    store.save_ticket_edits(ch, &journal)?;
     let edit = EditChannel::new().category(parent);
-    let Err(e) = channel.edit(http, edit).await else {
-        return Ok(());
+    let save = |targets| {
+        store.save_ticket_edits(ch, targets).map_err(|e| {
+            ApplyError::NeedsReconciliation(format!("could not save pending category edits: {e}"))
+        })
     };
-    if definitively_rejected(&e) {
-        return Err(ApplyError::Failed(format!("move failed: {e}")));
-    }
-    match current_parent(http, guild_id, channel).await {
-        // Moved; only the answer was lost.
-        Ok(now) if now == parent => Ok(()),
-        // After an ambiguous PATCH error, seeing the old (or another) parent
-        // does not prove Discord rejected the edit — it may still complete.
-        Ok(_) => Err(ApplyError::NeedsReconciliation(format!(
-            "move not confirmed: {e}; channel not in target category"
-        ))),
-        Err(read) => Err(ApplyError::NeedsReconciliation(format!(
-            "move not confirmed: {e}; {read}"
-        ))),
-    }
-}
-
-/// Re-establish proof on a manual repair when the category already matches.
-/// This requires the actual PATCH response for this guild, ticket and parent.
-async fn reconfirm_parent(
-    http: &Http,
-    guild_id: GuildId,
-    channel: ChannelId,
-    parent: ChannelId,
-) -> bool {
-    with_slots(|slots| {
-        if let Some(slot) = slots.get_mut(&channel.get()) {
-            slot.pending_clear = None;
+    match channel.edit(http, edit).await {
+        Ok(edited)
+            if edited.id == channel
+                && edited.guild_id == guild_id
+                && edited.parent_id == parent => {}
+        Ok(_) => {
+            return Err(ApplyError::NeedsReconciliation(
+                "unexpected category response".into(),
+            ))
         }
-    });
-    let edit = EditChannel::new().category(Some(parent));
-    channel.edit(http, edit).await.is_ok_and(|edited| {
-        edited.id == channel && edited.guild_id == guild_id && edited.parent_id == Some(parent)
-    })
+        Err(e) if definitively_rejected(&e) => {
+            save(&pending)?;
+            return Err(ApplyError::Failed(format!("move failed: {e}")));
+        }
+        Err(e) => {
+            // A no-op repair cannot prove delivery by reading the same value.
+            if previous == parent || current_parent(http, guild_id, channel).await != Ok(parent) {
+                return Err(ApplyError::NeedsReconciliation(format!(
+                    "move not confirmed: {e}"
+                )));
+            }
+        }
+    }
+    pending.remove(&target);
+    pending.remove(&previous.map_or(0, |id| id.get()));
+    save(&pending)?;
+    if !pending.is_empty() {
+        return Err(ApplyError::NeedsReconciliation(
+            "an earlier conflicting category edit is still unresolved".into(),
+        ));
+    }
+    Ok(())
 }
 
 enum Placement {
@@ -750,6 +756,7 @@ enum Placement {
 /// isn't there yet. Only the parent changes; overwrites are never synced.
 async fn place(
     http: &Http,
+    store: &RedbStore,
     guild_id: GuildId,
     channel: ChannelId,
     cfg: &TicketsConfig,
@@ -764,7 +771,7 @@ async fn place(
     if parent == Some(target) {
         return Ok(Placement::AlreadyThere(target));
     }
-    set_parent(http, guild_id, channel, Some(target)).await?;
+    set_parent(http, store, guild_id, channel, parent, Some(target)).await?;
     Ok(Placement::Moved {
         previous: parent,
         target,
@@ -784,7 +791,7 @@ async fn apply_status(
     status: QueueStatus,
     actor: Option<UserId>,
 ) -> Result<(), ApplyError> {
-    let placement = place(http, guild_id, channel, cfg, tier, status).await?;
+    let placement = place(http, store, guild_id, channel, cfg, tier, status).await?;
     let state = TicketQueueState {
         guild_id: guild_id.get().to_string(),
         channel_id: channel.get().to_string(),
@@ -803,10 +810,10 @@ async fn apply_status(
         state.save(store)
     };
     if let Err(e) = saved {
-        if let Placement::Moved { previous, .. } = placement {
+        if let Placement::Moved { previous, target } = placement {
             // Keep channel placement and stored state in agreement.
             if let Err(ApplyError::Failed(back) | ApplyError::NeedsReconciliation(back)) =
-                set_parent(http, guild_id, channel, previous).await
+                set_parent(http, store, guild_id, channel, Some(target), previous).await
             {
                 return Err(ApplyError::NeedsReconciliation(format!(
                     "state save failed: {e}; not moved back: {back}"
@@ -1117,7 +1124,7 @@ async fn run_command(
             // Authorized, same status: repair the placement only (e.g.
             // after an admin fixed the category); no state write.
             guard.mark_applied(message.id.get());
-            let placed = place(ctx.http(), guild_id, channel, cfg, &tier, target).await;
+            let placed = place(ctx.http(), store, guild_id, channel, cfg, &tier, target).await;
             let mut unconfirmed = matches!(placed, Err(ApplyError::NeedsReconciliation(_)));
             let text = match placed {
                 Ok(Placement::Skipped) => format!(
@@ -1126,7 +1133,10 @@ async fn run_command(
                 ),
                 Ok(Placement::AlreadyThere(_))
                     if !reconciliation_notified(channel.get())
-                        && !store.ticket_alert_active(channel.get()) =>
+                        && !store.ticket_alert_active(channel.get())
+                        && store
+                            .ticket_edits(channel.get())
+                            .is_ok_and(|edits| edits.is_empty()) =>
                 {
                     format!("Ticket is already **{}**.", target.label())
                 }
@@ -1143,10 +1153,19 @@ async fn run_command(
                     // a fresh PATCH. Never treat a category read as proof.
                     let confirmed = matches!(placement, Placement::Moved { .. })
                         || retry
-                        || reconfirm_parent(ctx.http(), guild_id, channel, parent).await;
+                        || set_parent(
+                            ctx.http(),
+                            store,
+                            guild_id,
+                            channel,
+                            Some(parent),
+                            Some(parent),
+                        )
+                        .await
+                        .is_ok();
                     if !confirmed {
                         unconfirmed = true;
-                        format!("Ticket currently appears in **{}**. The repair was not confirmed. Check the category and retry the command.", target.label())
+                        format!("Ticket currently appears in **{}**. The repair was not confirmed. An earlier move may still be pending. Check the category and retry the command.", target.label())
                     } else if let Err(e) = clear_incident(store, channel.get()) {
                         unconfirmed = true;
                         with_slots(|slots| {
@@ -1814,6 +1833,8 @@ mod tests {
         /// Ambiguous error (500); the first read-back still sees the old
         /// parent, then Discord finishes applying the move afterward.
         Delayed,
+        /// The test releases the edit after a newer PATCH returns.
+        Held,
         /// Applied with ambiguous error (500), and read-back also fails.
         Unknown,
     }
@@ -1885,6 +1906,7 @@ mod tests {
                             serde_json::json!({"code": 50013, "message": "Missing Permissions"}),
                         );
                     }
+                    Edit::Held => return (StatusCode::INTERNAL_SERVER_ERROR, empty),
                     Edit::Delayed => {
                         self.pending_parent = Some(target);
                         self.readable = true;
@@ -2338,6 +2360,53 @@ mod tests {
         warn().await;
         assert!(s.ticket_alert_active(ch));
         assert_eq!(s.list_alerts(10).len(), 1);
+        forget_channel(ch);
+    }
+
+    #[tokio::test]
+    async fn acknowledged_repair_cannot_cancel_an_earlier_delayed_edit() {
+        let ch = 9_000_049;
+        let gid = GuildId::new(1);
+        let db = TempDb::new("repair-overtakes-move");
+        let s = &db.store;
+        moving_cfg().save_for_guild(s, "1").unwrap();
+        s.remember_ticket("1", ch, 42).unwrap();
+        save_state(s, "1", ch, 42, QueueStatus::WaitingTeam);
+        let discord =
+            MovingDiscord::start(ch, &[Edit::Held, Edit::Confirmed, Edit::Confirmed]).await;
+        let cid = ChannelId::new(ch);
+        discord.ticket.lock().unwrap().reject_messages = true;
+        route_batch(&discord.http, s, gid, cid, &[reply(900, 7)]).await;
+        assert!(s.ticket_alert_active(ch));
+        assert!(s.ticket_edits(ch).unwrap().contains(&9002));
+        forget_channel(ch);
+        let reopened = db.reopen();
+        let s = &reopened.store;
+        let mut msg = Message::default();
+        msg.author.id = UserId::new(7);
+        msg.guild_id = Some(gid);
+        msg.channel_id = cid;
+        let repair = StatusCommand::Set(QueueStatus::WaitingTeam);
+        let guard = ChannelGuard::try_acquire(ch).unwrap();
+        msg.id = serenity::all::MessageId::new(901);
+        run_command(&discord.http, s, &msg, gid, repair, &guard).await;
+        assert!(s.ticket_alert_active(ch));
+        assert!(s.ticket_edits(ch).unwrap().contains(&9002));
+        {
+            let mut t = discord.ticket.lock().unwrap();
+            assert_eq!(t.moves, ["9002", "9001"]);
+            assert_eq!(t.parent, "9001");
+            // Only now does the original request take effect.
+            t.parent = t.moves[0].clone();
+        }
+        assert_eq!(s.list_alerts(10).len(), 1);
+        assert!(s.ticket_alert_active(ch));
+        msg.id = serenity::all::MessageId::new(902);
+        run_command(&discord.http, s, &msg, gid, repair, &guard).await;
+        assert_eq!(discord.ticket.lock().unwrap().parent, "9001");
+        assert!(!s.ticket_alert_active(ch));
+        assert!(s.ticket_edits(ch).unwrap().is_empty());
+        drop(guard);
         forget_channel(ch);
     }
 

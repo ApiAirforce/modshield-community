@@ -48,22 +48,47 @@
   let alerts = $state<Alert[]>([]);
   let loading = $state(true);
   let canMarkAll = $state(false);
+  let guilds = $state<string[]>([]);
+  let guild = $state("");
+  let offset = $state(0);
+  let hasMore = $state(false);
+  let verificationPending = $state(false);
+  const pageSize = 100;
   let err = $state<string | null>(null);
   let seq = 0;
 
-  async function load() {
+  async function load(start = offset, server = guild) {
     const my = ++seq;
     loading = true;
     err = null;
-    const r = await api<{ alerts?: Alert[]; can_mark_all?: boolean }>("/api/alerts?limit=100");
+    const params = new URLSearchParams({ limit: String(pageSize) });
+    if (server) params.set("guild", server);
+    if (start) params.set("offset", String(start));
+    const r = await api<{
+      alerts?: Alert[];
+      can_mark_all?: boolean;
+      scopes?: string[];
+      has_more?: boolean;
+      verification_pending?: boolean;
+    }>("/api/alerts?" + params.toString());
     if (my !== seq) return;
     loading = false;
     if (!r.ok) {
+      alerts = [];
+      canMarkAll = false;
+      hasMore = false;
+      verificationPending = false;
+      offset = 0;
       err = r.body.error || "Failed to load alerts";
       return;
     }
+    offset = start;
+    guild = server;
+    guilds = [...new Set((r.body.scopes ?? []).filter(s => s.startsWith("guild:")).map(s => s.slice(6)))];
+    hasMore = r.body.has_more ?? false;
+    verificationPending = r.body.verification_pending ?? false;
     alerts = r.body.alerts || [];
-    canMarkAll = r.body.can_mark_all ?? (alerts.length >= 100 || alerts.some(canMark));
+    canMarkAll = !guild && (r.body.can_mark_all ?? (alerts.length >= pageSize || alerts.some(canMark)));
   }
 
   onMount(() => {
@@ -129,6 +154,25 @@
     </div>
   </div>
 
+  {#if guilds.length || guild}
+    <label class="flex flex-wrap items-center gap-2 text-sm">
+      Server
+      <select class="min-w-0 max-w-full rounded-md border bg-background px-2 py-1.5"
+        value={guild} disabled={loading}
+        onchange={(event) => void load(0, event.currentTarget.value)}>
+        <option value="">All servers</option>
+        {#each guilds as id}
+          <option value={id}>{id}</option>
+        {/each}
+      </select>
+    </label>
+  {/if}
+  {#if verificationPending}
+    <p class="text-sm text-muted-foreground" role="status">
+      {guild ? "Discord access could not be verified. Refresh to try again." : "Some Discord access checks are pending. Select a server to check it separately."}
+    </p>
+  {/if}
+
   {#if err}
     <p class="text-sm text-destructive" role="alert">{err}</p>
   {/if}
@@ -137,7 +181,7 @@
     <p class="text-sm text-muted-foreground">Loading…</p>
   {/if}
 
-  {#if !loading && alerts.length === 0}
+  {#if !loading && !err && !verificationPending && !offset && alerts.length === 0}
     <Card>
       <CardContent class="flex flex-col items-center gap-2 py-12 text-center">
         <Bell class="h-8 w-8 text-muted-foreground/50" />
@@ -205,4 +249,13 @@
       </li>
     {/each}
   </ul>
+  {#if offset || hasMore}
+    <nav aria-label="Alert pages" class="flex flex-wrap items-center justify-between gap-2">
+      <Button type="button" size="sm" variant="outline" disabled={loading || offset === 0}
+        onclick={() => void load(Math.max(0, offset - pageSize))}>Newer alerts</Button>
+      <span class="text-xs text-muted-foreground" aria-live="polite">Page {offset / pageSize + 1}</span>
+      <Button type="button" size="sm" variant="outline" disabled={loading || !hasMore}
+        onclick={() => void load(offset + pageSize)}>Older alerts</Button>
+    </nav>
+  {/if}
 </div>

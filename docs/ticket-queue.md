@@ -76,8 +76,14 @@ remove is not handled.
   `!ticket status user` or `!ticket status owner` to confirm its queue.
   If Discord already shows the intended category, check it again after
   outstanding edits have settled. A read alone does not clear an incident.
-  A confirmed move or closing the ticket clears the incident. Marking an
-  alert as read only acknowledges the notification.
+  A successful repair cannot clear a conflicting move that is still in
+  flight, even after a restart. Once the delayed move arrives, repeat the
+  desired status command. Closing the ticket also ends the incident.
+  Marking an alert as read only acknowledges the notification.
+- Ticket warnings require a current team role or a live Discord management
+  check. Team viewers can read them. If a check times out, select the
+  server in **Alerts** to check it separately. Choose **Older alerts**
+  for earlier pages. Bulk acknowledgement applies only in All servers.
 - The Alerts inbox and ticket links require the Svelte dashboard. Classic
   has no Alerts inbox. For self-hosted installations, run `npm ci` and
   `npm run build` inside `dashboard-web`, deploy `dashboard-web/dist` in
