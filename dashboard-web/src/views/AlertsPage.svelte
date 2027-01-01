@@ -64,7 +64,8 @@
     loading = true;
     err = null;
     incomplete = partial;
-    const params = new URLSearchParams({ limit: String(pageSize) });
+    // Without the opt-in the server keeps sending the old cursors.
+    const params = new URLSearchParams({ limit: String(pageSize), cursor_version: "2" });
     if (keepOrder && verificationStart !== undefined) params.set("start", String(verificationStart));
     if (server) params.set("guild", server);
     if (history.length) params.set("after", history[history.length - 1]);

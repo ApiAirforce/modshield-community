@@ -49,6 +49,12 @@ let olderUnread = false;
 let partialOrder;
 let paginated = false;
 let managerVerified = false;
+// Query parameters of every alert list request.
+const alertQueries = [];
+// Six servers with an open ticket warning each, so that start positions 4 and 5 exist.
+const rotatingServers = ["100", "101", "102", "103", "999123", "999124"];
+const markedServers = new Set();
+let freshStart = 4;
 const protectedAlert = {
   id:"ticket", title:"Check ticket placement", scope:"guild:123",
   kind:"ticket_category_unconfirmed", can_acknowledge:true, severity:"warn", created_unix:1, read:false,
@@ -82,6 +88,39 @@ async function respond(route) {
     return send({});
   }
   if (path === "/api/alerts/unread-count") return send({unread:2});
+  if (path === "/api/alerts") {
+    alertQueries.push(Object.fromEntries(url.searchParams));
+    // Without this opt-in the server keeps old dashboards on the old cursors.
+    if (url.searchParams.get("cursor_version") !== "2") errors.push("GET /api/alerts without cursor_version=2");
+  }
+  if (path === "/api/alerts" && paginated === "rotating") {
+    // Every fresh list starts its access checks at the next position. A v2 cursor carries
+    // that position, page one has no cursor and only gets it back through `start`.
+    const selected = url.searchParams.get("guild");
+    const servers = selected ? [selected] : rotatingServers;
+    const after = url.searchParams.get("after");
+    const cursor = after?.match(/^v2:(\d+):visible:(.+)$/);
+    const start = Number(cursor?.[1] ?? url.searchParams.get("start") ?? freshStart++ % servers.length);
+    // The team role shows every warning. Only the server at the start position is verified
+    // in this request, the others still need a check.
+    const warnings = servers.map((id, i) => {
+      const read = markedServers.has(id);
+      return {...protectedAlert, id:"ticket-" + id, scope:"guild:" + id, created_unix:1400 - i,
+        read, can_acknowledge:!read && i === start, can_retry_check:!read && i !== start};
+    });
+    const rows = [...warnings, ...Array.from({length:101}, (_,i) => ({
+      ...ordinaryAlert, scope:"guild:999123", id:"notice-" + i, created_unix:1333 - i,
+      read:true, can_acknowledge:false, can_retry_check:false,
+    }))];
+    const offset = cursor ? rows.findIndex(a => a.created_unix + ":" + a.id === cursor[2]) + 1 : 0;
+    const alerts = rows.slice(offset, offset + 100);
+    const more = rows.length > offset + 100;
+    const end = alerts.at(-1);
+    return send({alerts, scopes:rotatingServers.map(id => "guild:" + id), page_reset:!!after && !cursor,
+      verification_pending:rows.some(a => a.can_retry_check), verification_start:start, has_more:more,
+      next_cursor:more ? `v2:${start}:visible:${end.created_unix}:${end.id}` : null,
+      can_mark_all:rows.some(a => !a.read && a.can_acknowledge)});
+  }
   if (path === "/api/alerts" && paginated) {
     const scoped = url.searchParams.get("guild") === "999123";
     const after = url.searchParams.get("after");
@@ -121,6 +160,12 @@ async function respond(route) {
     return send({error:"You cannot acknowledge this alert"}, 403);
   }
   if (path === "/api/alerts/read-all" && request.method() === "POST") {
+    if (paginated === "rotating") {
+      // Only the verified server is marked, the other warnings stay unread.
+      partialOrder = url.searchParams.get("start");
+      markedServers.add(rotatingServers[Number(partialOrder)]);
+      return send({ok:false, incomplete:true, marked:1});
+    }
     if (olderUnread) {
       partialOrder = url.searchParams.get("start");
       olderUnread = false;
@@ -330,6 +375,8 @@ try {
   assert.equal(partialOrder,"3");
   const incompleteNotice = page.getByText(/Alerts there may still be unread/);
   await incompleteNotice.waitFor();
+  // The reload after a partial update keeps the start position of that update.
+  assert.deepEqual(alertQueries.at(-1), {limit:"100", cursor_version:"2", start:"3"});
   const retryCheck = page.getByRole("button",{name:"Verify access and mark read",exact:true});
   assert.equal(await retryCheck.count(),0);
   assert.match(await page.getByText("Check ticket placement",{exact:true}).locator("xpath=ancestor::li[1]").innerText(), /unread/i);
@@ -375,6 +422,57 @@ try {
   await refreshAlerts.click();
   await warningTitle.waitFor();
   assert.ok(await previousAlerts.isDisabled());
+
+  // Runs an action and returns the query of the list request it caused.
+  const alertQuery = async action => {
+    await Promise.all([
+      page.waitForResponse(r => new URL(r.url()).pathname === "/api/alerts"),
+      action(),
+    ]);
+    return alertQueries.at(-1);
+  };
+  const pageOne = page.getByText("Page 1",{exact:true});
+  const pageTwo = page.getByText("Page 2",{exact:true});
+  const freshList = {limit:"100", cursor_version:"2"};
+  const secondPage = {...freshList, after:"v2:4:visible:1240:notice-93"};
+  // The warning of server 999123 is verified at position 4 and still unchecked at position 5.
+  const serverWarning = page.getByRole("listitem").filter({has:warningTitle, hasText:"guild:999123"});
+  const verifiedWarning = serverWarning.getByRole("button",{name:"Mark read",exact:true});
+  const uncheckedWarning = serverWarning.getByRole("button",{name:"Verify access and mark read",exact:true});
+
+  // Going back to page one hands over the start position of the open list. Without it
+  // the server would check the next server and this warning would lose its verified state.
+  paginated = "rotating";
+  assert.deepEqual(await alertQuery(() => serverFilter.selectOption("")), freshList);
+  await page.getByText(/Select a server to check it separately/).waitFor();
+  await verifiedWarning.waitFor();
+  assert.deepEqual(await alertQuery(() => nextAlerts.click()), secondPage);
+  await pageTwo.waitFor();
+  assert.equal(await warningTitle.count(),0);
+  assert.deepEqual(await alertQuery(() => previousAlerts.click()), {...freshList, start:"4"});
+  await pageOne.waitFor();
+  await verifiedWarning.waitFor();
+  assert.ok(await previousAlerts.isDisabled());
+
+  // Browser Back from another view opens a fresh page one without the old cursor.
+  assert.deepEqual(await alertQuery(() => nextAlerts.click()), secondPage);
+  await pageTwo.waitFor();
+  await nav("Account");
+  await heading("Account");
+  assert.deepEqual(await alertQuery(() => page.goBack()), freshList);
+  await pageOne.waitFor();
+  await uncheckedWarning.waitFor();
+  assert.ok(await previousAlerts.isDisabled());
+
+  // A partial Mark all read keeps the position. Choosing a server drops the notice and
+  // the position, and the button stays off because it would cover every server.
+  assert.deepEqual(await alertQuery(() => markAll.click()), {...freshList, start:"5"});
+  assert.equal(partialOrder,"5");
+  await incompleteNotice.waitFor();
+  assert.deepEqual(await alertQuery(() => serverFilter.selectOption("999123")), {...freshList, guild:"999123"});
+  await verifiedWarning.waitFor();
+  assert.equal(await incompleteNotice.count(),0);
+  assert.equal(await markAll.isDisabled(),true);
 
   // A team viewer sees an older warning on both lists, but the action
   // must still verify the current permission before marking it read.

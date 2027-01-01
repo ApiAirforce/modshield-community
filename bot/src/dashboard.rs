@@ -2914,8 +2914,10 @@ async fn list_alerts(
         .clamp(1, 200);
     // Sort by created_unix descending, then ID ascending. A boundary is
     // valid even if the previous page's last row is no longer visible.
-    // A v2 cursor carries scheduling hints, never authorization. Older
-    // timestamp:id clients keep their original boundary and live checks.
+    // A v2 cursor carries scheduling hints, never authorization. Only a
+    // client that asks for cursor_version=2 gets one and handles page_reset.
+    // All others keep timestamp:id and are never sent back to page one.
+    let v2_client = q.get("cursor_version").is_some_and(|v| v == "2");
     let mut previous_visibility = None;
     let mut start = q.get("start").and_then(|v| v.parse::<usize>().ok());
     let mut after = None;
@@ -2925,7 +2927,7 @@ async fn list_alerts(
             let (offset, rest) = rest.split_once(':').ok_or_else(invalid)?;
             let (visibility, boundary) = rest.split_once(':').ok_or_else(invalid)?;
             start = Some(offset.parse().map_err(|_| invalid())?);
-            previous_visibility = Some(visibility);
+            previous_visibility = v2_client.then_some(visibility);
             boundary
         } else {
             raw.as_str()
@@ -2946,37 +2948,51 @@ async fn list_alerts(
     } else {
         AlertQuery::Inbox
     };
-    let verified = verify_alert_servers(&st, &s, candidates.clone(), query, start).await;
+    let verified = verify_alert_servers(&st, &s, candidates, query, start).await;
     let current = require_session(&st, &headers)?;
     if current.account_id != s.account_id {
         return Err(deny(StatusCode::FORBIDDEN, "session changed"));
     }
     let scopes = alert_scopes_for_session(&st, &current);
-    // Fingerprint the visible scopes, independent of stored alert rows.
-    // Always calculate permission from this request, including on retries.
-    let mut visible = std::collections::BTreeSet::new();
-    for scope in &scopes {
-        if requested.as_ref().is_some_and(|selected| selected != scope) {
-            continue;
-        }
-        let ticket_read = scope
-            .strip_prefix("guild:")
-            .is_some_and(|guild| can_view_ticket_alerts(&st, &current, guild, &verified));
-        visible.insert((scope.as_str(), ticket_read));
-    }
+    // Filter the refreshed scopes, not the candidates from before the await.
+    // A team joined meanwhile belongs in the rows and the cursor, or neither.
+    let page_scopes: Vec<String> = scopes
+        .iter()
+        .filter(|scope| requested.as_ref().is_none_or(|wanted| wanted == *scope))
+        .cloned()
+        .collect();
+    // Evaluate visibility once per request. Rows and fingerprint share this
+    // snapshot, which is independent of the stored alert rows.
+    let visible: std::collections::BTreeMap<&str, bool> = page_scopes
+        .iter()
+        .map(|scope| {
+            let ticket_read = scope
+                .strip_prefix("guild:")
+                .is_some_and(|guild| can_view_ticket_alerts(&st, &current, guild, &verified));
+            (scope.as_str(), ticket_read)
+        })
+        .collect();
     let mut digest = Sha256::new();
-    for (scope, ticket_read) in visible {
+    for (scope, ticket_read) in &visible {
         digest.update((scope.len() as u64).to_be_bytes());
         digest.update(scope.as_bytes());
-        digest.update([ticket_read as u8]);
+        digest.update([*ticket_read as u8]);
     }
     let visibility = format!("{:x}", digest.finalize());
     let page_reset = previous_visibility.is_some_and(|prior| prior != visibility);
     if page_reset {
         after = None;
     }
-    let alerts = st.store.scoped_alerts(&candidates);
-    let alerts = visible_alerts(&st, &current, &scopes, alerts, &verified);
+    let alerts: Vec<_> = st
+        .store
+        .scoped_alerts(&page_scopes)
+        .into_iter()
+        .filter(|a| {
+            visible
+                .get(a.scope.as_str())
+                .is_some_and(|ticket_read| *ticket_read || a.kind != "ticket_category_unconfirmed")
+        })
+        .collect();
     let can_mark_all = requested.is_none()
         && alerts
             .iter()
@@ -3006,10 +3022,12 @@ async fn list_alerts(
     let has_more = page.len() > limit;
     page.truncate(limit);
     let next_cursor = page.last().filter(|_| has_more).map(|a| {
-        format!(
-            "v2:{}:{visibility}:{}:{}",
-            verified.start, a.created_unix, a.id
-        )
+        let boundary = format!("{}:{}", a.created_unix, a.id);
+        if v2_client {
+            format!("v2:{}:{visibility}:{boundary}", verified.start)
+        } else {
+            boundary
+        }
     });
     let alerts: Vec<_> = page
         .into_iter()
@@ -9885,6 +9903,251 @@ mod tests {
         std::fs::remove_file(path).unwrap();
     }
 
+    /// Answer `st`'s Discord checks locally and sign account "a" (Discord user
+    /// 73) in as session "own" for `guilds`. User 73 may manage every server,
+    /// except 101 while `lost` is set. `on_read` sees each path before the answer.
+    async fn start_alert_discord(
+        st: &mut AppState,
+        guilds: &[&str],
+        lost: &Arc<std::sync::atomic::AtomicBool>,
+        on_read: impl Fn(&str) + Clone + Send + Sync + 'static,
+    ) -> tokio::task::JoinHandle<()> {
+        let lost = lost.clone();
+        let router = axum::Router::new().fallback(move |uri: Uri| {
+            let path = uri.path();
+            on_read(path);
+            let guild = path.split('/').nth(2).unwrap_or_default();
+            let answer = if path.ends_with("/members/73") {
+                let denied = guild == "101" && lost.load(std::sync::atomic::Ordering::SeqCst);
+                let roles = if denied { vec![] } else { vec!["7"] };
+                json!({"user":{"id":"73"},"roles":roles})
+            } else {
+                json!({"id":guild,"owner_id":"42","roles":[{"id":"7","permissions":"32"}]})
+            };
+            async move { Json(answer) }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        st.alert_origin = Some(format!("http://{}", listener.local_addr().unwrap()));
+        st.bot_token = "test-only".into();
+        // Several pages in a row, without waiting out the per-second limits.
+        st.alert_budget = Arc::new(AlertBudget::new(192, 96));
+        let account: Account = serde_json::from_value(json!({
+            "id":"a","identities":[{"provider":"discord","provider_user_id":"73"}]
+        }))
+        .unwrap();
+        st.store.save_account(&account).unwrap();
+        let session = Session {
+            account_id: "a".into(),
+            display_name: "Test".into(),
+            guilds: guilds
+                .iter()
+                .map(|id| GuildInfo {
+                    id: id.to_string(),
+                    name: "test".into(),
+                    icon: None,
+                })
+                .collect(),
+            expires_unix: i64::MAX,
+            impersonator_id: None,
+            impersonator_name: None,
+            impersonation_via: None,
+            guilds_refreshed_unix: 0,
+        };
+        put_session(st, "own", session);
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() })
+    }
+
+    /// Store an unread ticket warning for `guild`.
+    fn push_warning(st: &AppState, id: &str, guild: &str, created_unix: i64) {
+        st.store
+            .push_alert(&Alert {
+                id: id.into(),
+                created_unix,
+                scope: format!("guild:{guild}"),
+                severity: "warn".into(),
+                kind: "ticket_category_unconfirmed".into(),
+                title: "Placement".into(),
+                body: String::new(),
+                href: String::new(),
+                read: false,
+                meta: json!({}),
+            })
+            .unwrap();
+    }
+
+    /// Two rows of the all-servers inbox for session "own".
+    async fn inbox_page(st: &AppState, query: &[(&str, &str)]) -> Value {
+        let mut params = HashMap::from([("limit".to_string(), "2".to_string())]);
+        for (key, value) in query {
+            params.insert(key.to_string(), value.to_string());
+        }
+        let mut headers = HeaderMap::new();
+        headers.insert(header::COOKIE, "session=own".parse().unwrap());
+        let page = list_alerts(State(st.clone()), headers, Query(params)).await;
+        page.unwrap().0
+    }
+
+    fn alert_ids(page: &Value) -> Vec<&str> {
+        let rows = page["alerts"].as_array().unwrap();
+        rows.iter().map(|a| a["id"].as_str().unwrap()).collect()
+    }
+
+    #[tokio::test]
+    async fn inbox_pages_keep_their_check_order_across_a_newer_inbox() {
+        let (mut st, path) = test_dashboard_state();
+        let lost = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reads = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen = reads.clone();
+        let record = move |path: &str| seen.lock().unwrap().push(path.to_string());
+        let guilds = ["100", "101", "102"];
+        let server = start_alert_discord(&mut st, &guilds, &lost, record).await;
+        for (id, guild, time) in [("w3", "102", 3), ("w2", "101", 2), ("w1", "100", 1)] {
+            push_warning(&st, id, guild, time);
+        }
+        // With a single free HTTP slot the first server is always asked first.
+        // The order is the sorted list rotated to that server.
+        let slots = st.alert_budget.active.try_acquire_many(3).unwrap();
+        // Every page asks Discord again about each server and the member there.
+        let assert_checked_from = |first: &str| {
+            let mut paths = std::mem::take(&mut *reads.lock().unwrap());
+            assert_eq!(paths[0], format!("/guilds/{first}"));
+            paths.sort_unstable();
+            let mut expected = Vec::new();
+            for id in guilds {
+                expected.push(format!("/guilds/{id}"));
+                expected.push(format!("/guilds/{id}/members/73"));
+            }
+            assert_eq!(paths, expected);
+        };
+        let v2 = ("cursor_version", "2");
+
+        let first = inbox_page(&st, &[v2]).await;
+        assert_checked_from("100");
+        assert_eq!(first["verification_start"], 0);
+        assert_eq!(alert_ids(&first), ["w3", "w2"]);
+        let after = ("after", first["next_cursor"].as_str().unwrap());
+
+        // Opening the inbox again meanwhile starts with the next server.
+        let newer = inbox_page(&st, &[v2]).await;
+        assert_checked_from("101");
+        assert_eq!(newer["verification_start"], 1);
+
+        // Page two keeps the order of page one, not that of the newer inbox.
+        let second = inbox_page(&st, &[v2, after]).await;
+        assert_checked_from("100");
+        assert_eq!(second["verification_start"], 0);
+        assert_eq!(second["page_reset"], false);
+        assert_eq!(alert_ids(&second), ["w1"]);
+        assert_eq!(second["alerts"][0]["can_acknowledge"], true);
+        assert_eq!(second["has_more"], false);
+
+        // The cursor repeats the order only. Access lost since then counts.
+        lost.store(true, std::sync::atomic::Ordering::SeqCst);
+        let denied = inbox_page(&st, &[v2, after]).await;
+        assert_checked_from("100");
+        assert_eq!(denied["verification_start"], 0);
+        assert_eq!(denied["page_reset"], true);
+        assert_eq!(alert_ids(&denied), ["w3", "w1"]);
+        drop(slots);
+        server.abort();
+        drop(st);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn old_client_pages_by_timestamp_and_id_without_a_reset() {
+        let (mut st, path) = test_dashboard_state();
+        let lost = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let server = start_alert_discord(&mut st, &["100", "101"], &lost, |_: &str| {}).await;
+        for (id, guild, time) in [
+            ("w6", "100", 6),
+            ("w5", "101", 5),
+            ("w4", "100", 4),
+            ("w3", "100", 3),
+            ("w2", "101", 2),
+            ("w1", "100", 1),
+        ] {
+            push_warning(&st, id, guild, time);
+        }
+
+        // Access to 101 is lost for page two and back for page three. An old
+        // client appends each page, so none may start over from the top.
+        for (after, denied, rows, next) in [
+            ("", false, ["w6", "w5"], json!("5:w5")),
+            ("5:w5", true, ["w4", "w3"], json!("3:w3")),
+            ("3:w3", false, ["w2", "w1"], Value::Null),
+        ] {
+            lost.store(denied, std::sync::atomic::Ordering::SeqCst);
+            let page = inbox_page(&st, &[("after", after)]).await;
+            assert_eq!(alert_ids(&page), rows, "{after:?}");
+            assert_eq!(page["next_cursor"], next, "{after:?}");
+            assert_eq!(page["has_more"], !next.is_null(), "{after:?}");
+            assert_ne!(page["page_reset"], true, "{after:?}");
+        }
+        server.abort();
+        drop(st);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn team_role_added_during_the_discord_check_counts_for_rows_and_marker() {
+        let (mut st, path) = test_dashboard_state();
+        st.store
+            .create_team("ops", "Operators", "owner", 1)
+            .unwrap();
+        st.store
+            .claim_guild(&GuildClaim {
+                guild: "200".into(),
+                team_id: "ops".into(),
+                name: "Test".into(),
+                icon: None,
+                platform: "discord".into(),
+                claimed_by: "owner".into(),
+                claimed_unix: 1,
+            })
+            .unwrap();
+        // The role is stored after the request started, before Discord answers.
+        let store = st.store.clone();
+        let join = move |_: &str| {
+            store
+                .add_member(&crate::store::TeamMember {
+                    team_id: "ops".into(),
+                    account_id: "a".into(),
+                    role: TeamRole::Viewer,
+                    added_unix: 2,
+                    added_by: "owner".into(),
+                })
+                .unwrap();
+        };
+        let lost = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let server = start_alert_discord(&mut st, &["100"], &lost, join).await;
+        for (id, guild, time) in [("w3", "200", 3), ("w2", "100", 2), ("w1", "200", 1)] {
+            push_warning(&st, id, guild, time);
+        }
+
+        for version in [Some("2"), None] {
+            st.store.remove_member("ops", "a").unwrap();
+            let versioned = version.map(|v| ("cursor_version", v));
+            let mut query: Vec<_> = versioned.into_iter().collect();
+            let first = inbox_page(&st, &query).await;
+            let scopes = first["scopes"].as_array().unwrap();
+            assert!(scopes.contains(&json!("guild:200")), "{version:?}");
+            assert_eq!(alert_ids(&first), ["w3", "w2"], "{version:?}");
+            // A viewer reads the team's warning. Only the Discord right allows more.
+            assert_eq!(first["alerts"][0]["can_acknowledge"], false, "{version:?}");
+            assert_eq!(first["alerts"][1]["can_acknowledge"], true, "{version:?}");
+
+            // The marker already covered the new role, so page two continues.
+            query.push(("after", first["next_cursor"].as_str().unwrap()));
+            let second = inbox_page(&st, &query).await;
+            assert_ne!(second["page_reset"], true, "{version:?}");
+            assert_eq!(alert_ids(&second), ["w1"], "{version:?}");
+        }
+        server.abort();
+        drop(st);
+        std::fs::remove_file(path).unwrap();
+    }
+
     #[test]
     fn one_actor_cannot_occupy_all_alert_batches() {
         let bulk = AlertBudget::default();
@@ -10157,6 +10420,7 @@ mod tests {
                     ("guild".into(), "999123".into()),
                     ("after".into(), cursor.to_owned()),
                     ("limit".into(), "100".into()),
+                    ("cursor_version".into(), "2".into()),
                 ])),
             )
         };
@@ -10170,8 +10434,19 @@ mod tests {
         assert_eq!(older["has_more"], false);
         assert_eq!(older["alerts"][1]["id"], "shared");
         // An open pre-deploy client sends only timestamp:id.
-        let legacy = page("11:new-1").await.unwrap().0;
-        assert_eq!(legacy["page_reset"], false);
+        let legacy = list_alerts(
+            State(st.clone()),
+            slow_headers.clone(),
+            Query(HashMap::from([
+                ("guild".into(), "999123".into()),
+                ("after".into(), "11:new-1".into()),
+                ("limit".into(), "100".into()),
+            ])),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_ne!(legacy["page_reset"], true);
         assert_eq!(legacy["alerts"][0]["id"], "new-0");
         assert_eq!(legacy["alerts"][1]["id"], "shared");
         assert_eq!(older["alerts"][1]["can_acknowledge"], true);
@@ -10333,7 +10608,10 @@ mod tests {
         let first = list_alerts(
             State(st.clone()),
             headers_for_test.clone(),
-            Query(HashMap::from([("limit".into(), "1".into())])),
+            Query(HashMap::from([
+                ("limit".into(), "1".into()),
+                ("cursor_version".into(), "2".into()),
+            ])),
         )
         .await
         .unwrap()
@@ -10350,6 +10628,7 @@ mod tests {
                 Query(HashMap::from([
                     ("after".into(), cursor.to_owned()),
                     ("limit".into(), "1".into()),
+                    ("cursor_version".into(), "2".into()),
                 ])),
             )
             .await
@@ -10366,6 +10645,7 @@ mod tests {
                 Query(HashMap::from([
                     ("limit".into(), "1".into()),
                     ("after".into(), boundary.to_owned()),
+                    ("cursor_version".into(), "2".into()),
                 ])),
             )
             .await
