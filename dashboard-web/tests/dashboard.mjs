@@ -83,8 +83,16 @@ async function respond(route) {
   if (path === "/api/alerts" && paginated) {
     const scoped = url.searchParams.get("guild") === "999123";
     const second = url.searchParams.get("after") === "1234:notice-99";
-    const rows = second ? [protectedAlert] : Array.from({length:100}, (_,i) => ({...ordinaryAlert, id:"notice-" + i}));
-    return send({alerts:scoped ? rows : [], scopes:["guild:100","guild:999123"], verification_pending:false,
+    const scope = "guild:999123";
+    const pending = scoped && protectedAlert.can_retry_check;
+    const rows = second
+      ? [{...protectedAlert, scope, can_retry_check:pending, can_acknowledge:false}]
+      : Array.from({length:100}, (_,i) => ({
+          ...ordinaryAlert, scope, id:"notice-" + i, created_unix:1333 - i,
+          read:true, can_acknowledge:false, can_retry_check:false,
+        }));
+    return send({alerts:scoped ? rows : [], scopes:["guild:100",scope],
+      verification_pending:pending, has_more:scoped && !second,
       next_cursor: scoped && !second ? "1234:notice-99" : null, can_mark_all:false});
   }
   if (path === "/api/alerts") return send({alerts:[protectedAlert, ordinaryAlert], can_mark_all:olderUnread || !ordinaryAlert.read || protectedAlert.can_acknowledge});
@@ -309,9 +317,12 @@ try {
   await serverFilter.waitFor();
   assert.equal(await page.getByText(/Select a server to check it separately/).count(),0);
   await serverFilter.selectOption("999123");
+  const pendingAccess = page.getByText("Discord access could not be verified. Refresh to try again.",{exact:true});
+  await pendingAccess.waitFor();
   const nextAlerts = page.getByRole("button",{name:"Older alerts",exact:true});
   await nextAlerts.click();
   await retryCheck.waitFor();
+  assert.ok(await pendingAccess.isVisible());
   await page.getByRole("button",{name:"Newer alerts",exact:true}).click();
   await retryCheck.waitFor({state:"detached"});
   await nextAlerts.click();
@@ -328,6 +339,7 @@ try {
   assert.equal(await markAll.isDisabled(),true);
   await retryCheck.click();
   await retryCheck.waitFor({state:"detached"});
+  await pendingAccess.waitFor({state:"detached"});
   assert.equal(protectedAlert.read,true);
   paginated = false;
   await page.setViewportSize(priorViewport);
