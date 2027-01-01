@@ -3147,6 +3147,7 @@ struct AlertBudget {
     active: tokio::sync::Semaphore,
     batches: tokio::sync::Semaphore,
     offsets: std::sync::Mutex<HashMap<(String, String, AlertQuery), usize>>,
+    identity_starts: std::sync::Mutex<HashMap<(String, String, String), usize>>,
     recent: std::sync::Mutex<std::collections::VecDeque<(std::time::Instant, String)>>,
     total: usize,
     per_account: usize,
@@ -3164,6 +3165,7 @@ impl AlertBudget {
             active: tokio::sync::Semaphore::new(4),
             batches: tokio::sync::Semaphore::new(8),
             offsets: Default::default(),
+            identity_starts: Default::default(),
             recent: Default::default(),
             total,
             per_account,
@@ -3192,7 +3194,6 @@ impl AlertBudget {
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum AlertQuery {
-    Identity,
     Scoped,
     Inbox,
     Count,
@@ -3203,12 +3204,12 @@ impl AlertBudget {
     // Change the starting point on each new multi-server pass. Keep unread
     // servers ahead of history. Even a perpetually slow first page cannot
     // prevent later servers from getting a turn when the deadline expires.
-    fn rotate<T>(
+    fn rotate(
         &self,
         actor: &str,
         effective: &str,
         op: AlertQuery,
-        ids: &mut [T],
+        ids: &mut [String],
         priority: usize,
     ) {
         if ids.len() < 2 {
@@ -3297,7 +3298,7 @@ async fn verify_alert_servers(
     let Some(account) = st.store.get_account(&session.account_id) else {
         return verified;
     };
-    let mut users: Vec<_> = account
+    let users: Vec<_> = account
         .identities
         .iter()
         .filter(|i| {
@@ -3339,20 +3340,24 @@ async fn verify_alert_servers(
             .as_deref()
             .unwrap_or(&session.account_id),
     };
-    // A long identity list must not starve identities at the end if a
-    // request times out. Start elsewhere on the next pass. The effective
-    // account still supplies all identities and each grant is fetched live.
-    budget.rotate(
-        reads.actor,
-        &session.account_id,
-        AlertQuery::Identity,
-        &mut users,
-        0,
-    );
     let lookups = stream::iter(candidates).map(|guild| {
         let auth = &auth;
         let users = &users;
         async move {
+            // Remember only where to start in the current identity list.
+            // Neither the index nor any previous response can grant access.
+            let key = (
+                reads.actor.to_owned(),
+                session.account_id.clone(),
+                guild.clone(),
+            );
+            let starts = &st.alert_budget.identity_starts;
+            let first = starts
+                .lock()
+                .ok()
+                .and_then(|map| map.get(&key).copied())
+                .unwrap_or(0)
+                % users.len();
             let lookup = async {
                 let path = format!("{origin}/guilds/{guild}");
                 let server = match reads.get(&path, auth).await {
@@ -3374,7 +3379,7 @@ async fn verify_alert_servers(
                     return Err(());
                 }
                 let mut unavailable = false;
-                for user in users {
+                for user in users.iter().cycle().skip(first).take(users.len()) {
                     let member = match reads.get(&format!("{path}/members/{user}"), auth).await {
                         Ok(value) => value,
                         Err(DiscordReadError::Missing) => continue,
@@ -3403,10 +3408,26 @@ async fn verify_alert_servers(
             };
             // Pending entries stay retryable on deadline, network failure,
             // rate limit or bad payload. Only verified results leave pending.
-            let uid = tokio::time::timeout(std::time::Duration::from_secs(3), lookup)
+            let result = tokio::time::timeout(std::time::Duration::from_secs(3), lookup)
                 .await
-                .ok()?
-                .ok()?;
+                .ok()
+                .and_then(Result::ok);
+            if users.len() > 1 {
+                // A successful lookup should stay first for an immediate click.
+                // Only advance after an incomplete pass. Fetch every grant live.
+                let next = match &result {
+                    Some(Some(uid)) => users.iter().position(|u| *u == uid.as_str()).unwrap_or(0),
+                    Some(None) => first,
+                    None => (first + 1) % users.len(),
+                };
+                if let Ok(mut map) = starts.lock() {
+                    if map.len() >= 1024 && !map.contains_key(&key) {
+                        map.clear();
+                    }
+                    map.insert(key, next);
+                }
+            }
+            let uid = result?;
             Some((guild, uid))
         }
     });
@@ -9522,6 +9543,7 @@ mod tests {
                 guilds.fetch_add(1, Ordering::SeqCst);
                 async move { Json(json!({"id":guild,"owner_id":"42","roles":[{"id":"7","permissions":"32"}]})) }
             }))
+            .route("/guilds/:guild/members/80", get(|| async { Json(json!({"user":{"id":"80"},"roles":["7"]})) }))
             .route("/guilds/:guild/members/74", get(|| async { Json(json!({"user":{"id":"74"},"roles":["7"]})) }))
             .route("/guilds/:guild/members/73", get(move || {
                 members.fetch_add(1, Ordering::SeqCst);
@@ -9642,12 +9664,16 @@ mod tests {
             drop(st.alert_budget.reserve("a"));
         }
         assert!(st.alert_budget.reserve("a").is_none());
+        // Hold every aggregate slot throughout the scoped request. A check
+        // using the wrong budget cannot succeed by waiting out its window.
+        let exhausted = st.alert_budget.active.try_acquire_many(4).unwrap();
         let before_guild = guild_hits.load(Ordering::SeqCst);
         let before_member = member_hits.load(Ordering::SeqCst);
         let empty = list_alerts(State(st.clone()), headers.clone(), scoped("105"))
             .await
             .unwrap()
             .0;
+        drop(exhausted);
         assert_eq!(guild_hits.load(Ordering::SeqCst), before_guild + 1);
         assert_eq!(member_hits.load(Ordering::SeqCst), before_member + 1);
         assert_eq!(empty["verification_pending"], false);
@@ -9729,6 +9755,37 @@ mod tests {
         assert_eq!(selected["verification_pending"], false);
         assert_eq!(selected["alerts"][0]["id"], "warning-100");
         assert_eq!(selected["alerts"][0]["can_acknowledge"], true);
+        // A successful first identity must still be tried first after listing.
+        // Rotating it to the end would require 14 calls in three seconds.
+        let ids: Vec<_> = (80..93)
+            .map(|id| json!({"provider":"discord","provider_user_id":id.to_string()}))
+            .collect();
+        let account: Account =
+            serde_json::from_value(json!({"id":"many","identities":ids})).unwrap();
+        st.store.save_account(&account).unwrap();
+        let mut many = session.clone();
+        many.account_id = "many".into();
+        many.guilds.truncate(1);
+        put_session(&st, "many-linked", many);
+        let mut many_headers = HeaderMap::new();
+        many_headers.insert(header::COOKIE, "session=many-linked".parse().unwrap());
+        st.alert_budget = Arc::new(AlertBudget::default());
+        let inbox = list_alerts(
+            State(st.clone()),
+            many_headers.clone(),
+            Query(HashMap::new()),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(inbox["alerts"][0]["id"], "warning-100");
+        assert_eq!(inbox["alerts"][0]["can_acknowledge"], true);
+        let marked = alert_mark_read(State(st.clone()), many_headers, Path("warning-100".into()))
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(marked["ok"], true);
+        assert_eq!(st.alert_budget.recent.lock().unwrap().len(), 4);
         server.abort();
         drop(st);
         std::fs::remove_file(path).unwrap();
