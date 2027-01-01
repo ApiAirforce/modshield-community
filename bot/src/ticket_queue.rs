@@ -8,7 +8,11 @@
 //!
 //! Failure handling: the channel is moved first and state is written only after
 //! a successful move; if the state write fails the move is reverted
-//! (best-effort). Work on one channel is serialized in-process so concurrent
+//! (best-effort). When Discord's answer to a move is ambiguous, the channel is
+//! read back; if it is not confirmed in the target category (including when the
+//! read still sees the old parent while Discord may still be applying the edit,
+//! or when the read fails), the ticket is flagged as needing reconciliation
+//! instead of reporting success or a definitive failure. Work on one channel is serialized in-process so concurrent
 //! messages cannot interleave read-move-write. Replies that arrive while the
 //! channel is busy are queued (in message order) and routed by the task that
 //! holds the channel before it releases it, so no reply is lost to a timeout.
@@ -34,9 +38,9 @@ use airforce_modbot_core::ticket_queue::{
     TicketQueueState, Transition,
 };
 use airforce_modbot_core::tickets::TicketStatus;
-use airforce_modbot_core::TicketsConfig;
+use airforce_modbot_core::{ConfigStore, TicketsConfig};
 
-use crate::store::RedbStore;
+use crate::store::{Alert, RedbStore};
 
 /// Replies kept per busy channel; the oldest are dropped first (the newest
 /// replies decide the status).
@@ -105,6 +109,9 @@ struct Slot {
     last_applied: u64,
     /// Tier qualification published by the holding command, if any.
     published: Option<Published>,
+    /// Staff was already warned in-channel that automatic routing could not
+    /// confirm a category move; cleared once placement/status succeeds again.
+    reconciliation_notified: bool,
 }
 
 impl Slot {
@@ -217,6 +224,24 @@ pub(crate) async fn lifecycle(channel: u64) -> tokio::sync::OwnedMutexGuard<()> 
 
 fn is_closing(channel: u64) -> bool {
     with_slots(|slots| slots.get(&channel).is_some_and(|s| s.closing))
+}
+
+fn reconciliation_notified(channel: u64) -> bool {
+    with_slots(|slots| {
+        slots
+            .get(&channel)
+            .is_some_and(|s| s.reconciliation_notified)
+    })
+}
+
+fn set_reconciliation_notified(channel: u64, notified: bool) {
+    with_slots(|slots| {
+        if notified {
+            slots.entry(channel).or_default().reconciliation_notified = true;
+        } else if let Some(slot) = slots.get_mut(&channel) {
+            slot.reconciliation_notified = false;
+        }
+    });
 }
 
 /// Close intent for one channel; cleared if the close is abandoned midway.
@@ -614,6 +639,64 @@ async fn current_parent(
     }
 }
 
+/// Why a move or status change did not go through.
+#[derive(Debug)]
+enum ApplyError {
+    /// Nothing changed: no status was saved and the move did not happen (or
+    /// was reverted).
+    Failed(String),
+    /// No status was saved, but the channel may be in another category than
+    /// the saved status says; staff has to check.
+    NeedsReconciliation(String),
+}
+
+impl From<String> for ApplyError {
+    fn from(e: String) -> Self {
+        Self::Failed(e)
+    }
+}
+
+impl std::fmt::Display for ApplyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Failed(e) => f.write_str(e),
+            Self::NeedsReconciliation(e) => write!(f, "needs reconciliation: {e}"),
+        }
+    }
+}
+
+/// Set the channel's parent category. When the answer leaves open whether
+/// Discord applied the edit, the channel is read back; any outcome other than
+/// confirming the target category requires reconciliation because an in-flight
+/// PATCH can still take effect after a stale read. Caller holds the channel
+/// guard.
+async fn set_parent(
+    http: &Http,
+    guild_id: GuildId,
+    channel: ChannelId,
+    parent: Option<ChannelId>,
+) -> Result<(), ApplyError> {
+    let edit = EditChannel::new().category(parent);
+    let Err(e) = channel.edit(http, edit).await else {
+        return Ok(());
+    };
+    if definitively_rejected(&e) {
+        return Err(ApplyError::Failed(format!("move failed: {e}")));
+    }
+    match current_parent(http, guild_id, channel).await {
+        // Moved; only the answer was lost.
+        Ok(now) if now == parent => Ok(()),
+        // After an ambiguous PATCH error, seeing the old (or another) parent
+        // does not prove Discord rejected the edit — it may still complete.
+        Ok(_) => Err(ApplyError::NeedsReconciliation(format!(
+            "move not confirmed: {e}; channel not in target category"
+        ))),
+        Err(read) => Err(ApplyError::NeedsReconciliation(format!(
+            "move not confirmed: {e}; {read}"
+        ))),
+    }
+}
+
 /// A completed move; `previous` is the parent before the move.
 struct Moved {
     previous: Option<ChannelId>,
@@ -628,7 +711,7 @@ async fn place(
     cfg: &TicketsConfig,
     tier: &str,
     status: QueueStatus,
-) -> Result<Option<Moved>, String> {
+) -> Result<Option<Moved>, ApplyError> {
     let Some(target) = q::target_category(cfg, status, tier) else {
         return Ok(None);
     };
@@ -637,10 +720,7 @@ async fn place(
     if parent == Some(target) {
         return Ok(None);
     }
-    channel
-        .edit(http, EditChannel::new().category(Some(target)))
-        .await
-        .map_err(|e| format!("move failed: {e}"))?;
+    set_parent(http, guild_id, channel, Some(target)).await?;
     Ok(Some(Moved { previous: parent }))
 }
 
@@ -648,7 +728,7 @@ async fn place(
 #[allow(clippy::too_many_arguments)]
 async fn apply_status(
     http: &Http,
-    store: &RedbStore,
+    store: &impl ConfigStore,
     guild_id: GuildId,
     channel: ChannelId,
     cfg: &TicketsConfig,
@@ -656,7 +736,7 @@ async fn apply_status(
     tier: &str,
     status: QueueStatus,
     actor: Option<UserId>,
-) -> Result<(), String> {
+) -> Result<(), ApplyError> {
     let moved = place(http, guild_id, channel, cfg, tier, status).await?;
     let state = TicketQueueState {
         guild_id: guild_id.get().to_string(),
@@ -670,11 +750,15 @@ async fn apply_status(
     if let Err(e) = state.save(store) {
         if let Some(moved) = moved {
             // Keep channel placement and stored state in agreement.
-            let _ = channel
-                .edit(http, EditChannel::new().category(moved.previous))
-                .await;
+            if let Err(ApplyError::Failed(back) | ApplyError::NeedsReconciliation(back)) =
+                set_parent(http, guild_id, channel, moved.previous).await
+            {
+                return Err(ApplyError::NeedsReconciliation(format!(
+                    "state save failed: {e}; not moved back: {back}"
+                )));
+            }
         }
-        return Err(format!("state save failed: {e}"));
+        return Err(ApplyError::Failed(format!("state save failed: {e}")));
     }
     Ok(())
 }
@@ -824,6 +908,49 @@ async fn say(ctx: &impl CacheHttp, channel: ChannelId, text: impl Into<String>) 
     let _ = channel.say(ctx.http(), text.into()).await;
 }
 
+/// Run under the channel lifecycle lock. Never put message contents, role
+/// names or Discord error details into the server-wide inbox.
+async fn warn_reconciliation(
+    ctx: &impl CacheHttp,
+    store: &RedbStore,
+    guild: GuildId,
+    channel: ChannelId,
+    warning: &str,
+) {
+    if is_closing(channel.get()) {
+        return;
+    }
+    if channel.say(ctx.http(), warning).await.is_err() {
+        // A manual command still gets an answer on Discord, but should not
+        // create a second alert for the same unresolved placement.
+        if is_closing(channel.get()) || reconciliation_notified(channel.get()) {
+            return;
+        }
+        let alert = Alert {
+            id: format!("{}-{guild}-{channel}", RedbStore::new_alert_id()),
+            created_unix: chrono::Utc::now().timestamp(),
+            scope: format!("guild:{guild}"),
+            severity: "warn".into(),
+            kind: "ticket_category_unconfirmed".into(),
+            title: "Check the Discord ticket category".into(),
+            body: format!(
+                "ModShield could not confirm the category of ticket channel {channel} or post a warning there. Check the channel in Discord and run !ticket status team, !ticket status user, or !ticket status owner to set the intended queue."
+            ),
+            href: format!("/servers/{guild}?tab=tickets"),
+            read: false,
+            meta: serde_json::json!({"guild": guild.to_string(), "channel": channel.to_string()}),
+        };
+        if let Err(err) = store.push_alert(&alert) {
+            eprintln!(
+                "ticket queue: guild {guild} #{channel}: could not save dashboard alert: {err}"
+            );
+            return;
+        }
+    }
+    // A confirmed move or a close clears the per-channel notification flag.
+    set_reconciliation_notified(channel.get(), true);
+}
+
 /// True when `message` is `!ticket status …` in a live ticket with the queue
 /// on. The host runs its message-removal filters first and only then hands
 /// the message to [`on_command`].
@@ -930,21 +1057,38 @@ async fn run_command(
             // after an admin fixed the category); no state write.
             guard.mark_applied(message.id.get());
             let placed = place(ctx.http(), guild_id, channel, cfg, &tier, target).await;
+            let unconfirmed = matches!(placed, Err(ApplyError::NeedsReconciliation(_)));
             let text = match placed {
-                Ok(Some(_)) => format!(
-                    "Ticket is already **{}**; moved it to its category.",
-                    target.label()
-                ),
-                Ok(None) => format!("Ticket is already **{}**.", target.label()),
-                Err(e) => {
-                    eprintln!("⚠️ ticket queue: guild {guild} #{}: {e}", channel.get());
+                Ok(Some(_)) => {
+                    set_reconciliation_notified(channel.get(), false);
                     format!(
-                        "Ticket is already **{}**, but it could not be moved to its category. Check the queue categories and the bot's Manage Channels permission.",
+                        "Ticket is already **{}**; moved it to its category.",
                         target.label()
                     )
                 }
+                Ok(None) => {
+                    set_reconciliation_notified(channel.get(), false);
+                    format!("Ticket is already **{}**.", target.label())
+                }
+                Err(e) => {
+                    eprintln!("⚠️ ticket queue: guild {guild} #{}: {e}", channel.get());
+                    match e {
+                        ApplyError::Failed(_) => format!(
+                            "Ticket is already **{}**, but it could not be moved to its category. Check the queue categories and the bot's Manage Channels permission.",
+                            target.label()
+                        ),
+                        ApplyError::NeedsReconciliation(_) => format!(
+                            "Ticket is already **{}**, but the move to its category could not be confirmed. Check the channel's category and run the command again.",
+                            target.label()
+                        ),
+                    }
+                }
             };
-            say(ctx, channel, text).await;
+            if unconfirmed {
+                warn_reconciliation(ctx, store, guild_id, channel, &text).await;
+            } else {
+                say(ctx, channel, text).await;
+            }
         }
         CommandPlan::Apply(status) => {
             // Replies arriving during the move while no state is saved yet are
@@ -977,6 +1121,7 @@ async fn run_command(
                 Ok(()) => {
                     // Replies older than this command must not override it.
                     guard.mark_applied(message.id.get());
+                    set_reconciliation_notified(channel.get(), false);
                     say(
                         ctx,
                         channel,
@@ -986,12 +1131,15 @@ async fn run_command(
                 }
                 Err(e) => {
                     eprintln!("⚠️ ticket queue: guild {guild} #{}: {e}", channel.get());
-                    say(
-                        ctx,
-                        channel,
-                        "Could not update the ticket status. Check the queue categories and the bot's Manage Channels permission.",
-                    )
-                    .await;
+                    let text = match e {
+                        ApplyError::Failed(_) => "Could not update the ticket status. Check the queue categories and the bot's Manage Channels permission.",
+                        ApplyError::NeedsReconciliation(_) => "Could not confirm which category this ticket is in, so its status was not changed. Check the channel's category and run the command again.",
+                    };
+                    if matches!(e, ApplyError::NeedsReconciliation(_)) {
+                        warn_reconciliation(ctx, store, guild_id, channel, text).await;
+                    } else {
+                        say(ctx, channel, text).await;
+                    }
                 }
             }
         }
@@ -1080,7 +1228,7 @@ async fn route_batch(
     }
     let decision = plan_route(store, &guild, channel.get(), cfg, batch);
     if let Some(apply) = decision.apply {
-        if let Err(e) = apply_status(
+        match apply_status(
             ctx.http(),
             store,
             guild_id,
@@ -1093,7 +1241,24 @@ async fn route_batch(
         )
         .await
         {
-            eprintln!("⚠️ ticket queue: guild {guild} #{}: {e}", channel.get());
+            Ok(()) => {
+                set_reconciliation_notified(channel.get(), false);
+            }
+            Err(e) => {
+                eprintln!("⚠️ ticket queue: guild {guild} #{}: {e}", channel.get());
+                if matches!(e, ApplyError::NeedsReconciliation(_))
+                    && !reconciliation_notified(channel.get())
+                {
+                    warn_reconciliation(
+                        ctx,
+                        store,
+                        guild_id,
+                        channel,
+                        "Could not confirm this ticket's category after automatic queue routing, so its status was not changed. Staff: check the channel's category and run `!ticket status team`, `!ticket status user`, or `!ticket status owner` to reconcile.",
+                    )
+                    .await;
+                }
+            }
         }
     }
     decision.qualified
@@ -1509,6 +1674,462 @@ mod tests {
     impl Drop for TempDb {
         fn drop(&mut self) {
             let _ = std::fs::remove_file(&self.path);
+        }
+    }
+
+    /// Active queue without categories (tracks the status, never moves).
+    /// Role 500 is ticket support, role 600 may escalate.
+    fn tracking_cfg() -> TicketsConfig {
+        let mut cfg = TicketsConfig {
+            enabled: true,
+            support_role_id: "500".into(),
+            ..Default::default()
+        };
+        cfg.queue.enabled = true;
+        cfg.queue.escalation_role_ids = vec!["600".into()];
+        cfg
+    }
+
+    fn customer_reply(id: u64, opener: u64) -> PendingReply {
+        PendingReply {
+            role: Role::Known(Participant::Opener),
+            ..reply(id, opener)
+        }
+    }
+
+    fn saved_status(s: &RedbStore, guild: &str, channel: u64) -> Option<QueueStatus> {
+        let state = TicketQueueState::load(s, guild, &channel.to_string())?;
+        Some(state.status)
+    }
+
+    /// What a category edit does in the mock Discord server.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Edit {
+        /// Applied, only the answer is lost (500).
+        LostAck,
+        /// Definitively rejected (403); not applied.
+        Rejected,
+        /// Ambiguous error (500); the first read-back still sees the old
+        /// parent, then Discord finishes applying the move afterward.
+        Delayed,
+        /// Applied with ambiguous error (500), and read-back also fails.
+        Unknown,
+    }
+
+    /// Ticket channel of [`MovingDiscord`]; the n-th edit does `script[n]`.
+    struct FakeTicket {
+        id: String,
+        parent: String,
+        pending_parent: Option<String>,
+        readable: bool,
+        script: &'static [Edit],
+        moves: Vec<String>,
+        answers: Vec<String>,
+        reject_messages: bool,
+    }
+
+    impl FakeTicket {
+        fn respond(
+            &mut self,
+            method: &axum::http::Method,
+            path: &str,
+            body: &[u8],
+        ) -> (axum::http::StatusCode, serde_json::Value) {
+            use axum::http::StatusCode;
+            let empty = serde_json::json!({});
+            if path.ends_with("/members/7") {
+                let mut member = serenity::all::Member::default();
+                member.user.id = UserId::new(7);
+                member.roles = vec![serenity::all::RoleId::new(500)];
+                return (StatusCode::OK, serde_json::to_value(member).unwrap());
+            }
+            if path.ends_with("/messages") {
+                self.answers
+                    .push(String::from_utf8_lossy(body).into_owned());
+                if self.reject_messages {
+                    return (
+                        StatusCode::FORBIDDEN,
+                        serde_json::json!({"code": 50013, "message": "Missing Permissions"}),
+                    );
+                }
+                return (
+                    StatusCode::OK,
+                    serde_json::to_value(Message::default()).unwrap(),
+                );
+            }
+            let Some((_, id)) = path.rsplit_once("/channels/") else {
+                return (StatusCode::OK, empty);
+            };
+            let is_ticket = id == self.id;
+            if is_ticket && *method == axum::http::Method::PATCH {
+                let edit = self.script[self.moves.len()];
+                let body: serde_json::Value = serde_json::from_slice(body).unwrap();
+                let target = body["parent_id"].as_str().unwrap().to_string();
+                self.moves.push(target.clone());
+                match edit {
+                    Edit::LostAck => {
+                        self.parent = target;
+                        self.readable = true;
+                        return (StatusCode::INTERNAL_SERVER_ERROR, empty);
+                    }
+                    Edit::Rejected => {
+                        self.readable = true;
+                        return (
+                            StatusCode::FORBIDDEN,
+                            serde_json::json!({"code": 50013, "message": "Missing Permissions"}),
+                        );
+                    }
+                    Edit::Delayed => {
+                        self.pending_parent = Some(target);
+                        self.readable = true;
+                        return (StatusCode::INTERNAL_SERVER_ERROR, empty);
+                    }
+                    Edit::Unknown => {
+                        self.parent = target;
+                        self.readable = false;
+                        return (StatusCode::INTERNAL_SERVER_ERROR, empty);
+                    }
+                }
+            }
+            if is_ticket && !self.readable {
+                return (StatusCode::INTERNAL_SERVER_ERROR, empty);
+            }
+            let channel = serde_json::json!({
+                "id": id,
+                "guild_id": "1",
+                "type": if is_ticket { 0 } else { 4 },
+                "name": "channel",
+                "position": 0,
+                "permission_overwrites": [],
+                "parent_id": is_ticket.then_some(&self.parent),
+            });
+            if is_ticket {
+                if let Some(next) = self.pending_parent.take() {
+                    self.parent = next;
+                }
+            }
+            (StatusCode::OK, channel)
+        }
+    }
+
+    /// Discord stand-in for a ticket that starts in the team category 9001.
+    /// Member 7 is ticket support.
+    struct MovingDiscord {
+        http: Http,
+        ticket: Arc<Mutex<FakeTicket>>,
+        server: tokio::task::JoinHandle<()>,
+    }
+
+    impl MovingDiscord {
+        async fn start(channel: u64, script: &'static [Edit]) -> Self {
+            let ticket = Arc::new(Mutex::new(FakeTicket {
+                id: channel.to_string(),
+                parent: "9001".into(),
+                pending_parent: None,
+                readable: true,
+                script,
+                moves: Vec::new(),
+                answers: Vec::new(),
+                reject_messages: false,
+            }));
+            let shared = ticket.clone();
+            let mock = axum::Router::new().fallback(
+                move |method: axum::http::Method, uri: axum::http::Uri, body: axum::body::Bytes| {
+                    let shared = shared.clone();
+                    async move {
+                        let (status, json) =
+                            shared.lock().unwrap().respond(&method, uri.path(), &body);
+                        (status, axum::Json(json))
+                    }
+                },
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let http = serenity::http::HttpBuilder::new("test-only")
+                .ratelimiter_disabled(true)
+                .proxy(format!("http://{}", listener.local_addr().unwrap()))
+                .build();
+            let server = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+            Self {
+                http,
+                ticket,
+                server,
+            }
+        }
+    }
+
+    impl Drop for MovingDiscord {
+        fn drop(&mut self) {
+            self.server.abort();
+        }
+    }
+
+    fn moving_cfg() -> TicketsConfig {
+        let mut cfg = tracking_cfg();
+        cfg.queue.team_category_id = "9001".into();
+        cfg.queue.user_category_id = "9002".into();
+        cfg
+    }
+
+    /// Staff sets a Waiting for Team ticket to Waiting for User through the
+    /// real executor. Returns the answer, the saved status and the category.
+    async fn command_with_edit(
+        ch: u64,
+        script: &'static [Edit],
+    ) -> (String, Option<QueueStatus>, String) {
+        let db = TempDb::new(&format!("move-{ch}"));
+        let s = &db.store;
+        moving_cfg().save_for_guild(s, "1").unwrap();
+        s.remember_ticket("1", ch, 42).unwrap();
+        save_state(s, "1", ch, 42, QueueStatus::WaitingTeam);
+        let discord = MovingDiscord::start(ch, script).await;
+        let gid = GuildId::new(1);
+        let mut message = Message::default();
+        message.author.id = UserId::new(7);
+        message.id = serenity::all::MessageId::new(401);
+        message.channel_id = ChannelId::new(ch);
+        message.guild_id = Some(gid);
+        let cmd = StatusCommand::Set(QueueStatus::WaitingUser);
+        let guard = ChannelGuard::try_acquire(ch).expect("idle channel");
+        run_command(&discord.http, s, &message, gid, cmd, &guard).await;
+        drop(guard);
+        forget_channel(ch);
+        let ticket = discord.ticket.lock().unwrap();
+        assert_eq!(ticket.moves, ["9002"]);
+        assert_eq!(ticket.answers.len(), 1, "{:?}", ticket.answers);
+        (
+            ticket.answers[0].clone(),
+            saved_status(s, "1", ch),
+            ticket.parent.clone(),
+        )
+    }
+
+    #[tokio::test]
+    async fn move_with_a_lost_answer_is_saved_after_read_back() {
+        let (said, status, parent) = command_with_edit(9_000_030, &[Edit::LostAck]).await;
+        assert!(said.contains("set to **Waiting for User**"), "{said}");
+        assert_eq!(status, Some(QueueStatus::WaitingUser));
+        assert_eq!(parent, "9002");
+    }
+
+    #[tokio::test]
+    async fn move_that_did_not_happen_keeps_the_status() {
+        let (said, status, parent) = command_with_edit(9_000_031, &[Edit::Rejected]).await;
+        assert!(said.contains("Could not update the ticket"), "{said}");
+        assert_eq!(status, Some(QueueStatus::WaitingTeam));
+        assert_eq!(parent, "9001");
+    }
+
+    #[tokio::test]
+    async fn delayed_move_after_ambiguous_error_is_flagged_for_reconciliation() {
+        let (said, status, parent) = command_with_edit(9_000_036, &[Edit::Delayed]).await;
+        assert!(said.contains("Could not confirm"), "{said}");
+        assert!(!said.contains("Could not update"), "{said}");
+        assert!(!said.contains("set to"), "{said}");
+        assert_eq!(status, Some(QueueStatus::WaitingTeam));
+        // The first read-back saw 9001, then Discord finished applying the move.
+        assert_eq!(parent, "9002");
+    }
+
+    #[tokio::test]
+    async fn automatic_routing_flags_delayed_move_once_until_resolved() {
+        let ch = 9_000_038;
+        let db = TempDb::new("auto-reconcile");
+        let s = &db.store;
+        moving_cfg().save_for_guild(s, "1").unwrap();
+        s.remember_ticket("1", ch, 42).unwrap();
+        save_state(s, "1", ch, 42, QueueStatus::WaitingTeam);
+
+        // Two ambiguous edits followed by a confirmed move after reconciliation.
+        let discord =
+            MovingDiscord::start(ch, &[Edit::Delayed, Edit::Unknown, Edit::LostAck]).await;
+        let gid = GuildId::new(1);
+        let cid = ChannelId::new(ch);
+
+        // First staff reply hits Delayed: read-back sees 9001, then Discord flips to 9002.
+        route_batch(&discord.http, s, gid, cid, &[reply(501, 7)]).await;
+        assert_eq!(saved_status(s, "1", ch), Some(QueueStatus::WaitingTeam));
+        {
+            let ticket = discord.ticket.lock().unwrap();
+            assert_eq!(ticket.parent, "9002");
+            assert_eq!(ticket.answers.len(), 1);
+            assert!(
+                ticket.answers[0].contains("Could not confirm"),
+                "{:?}",
+                ticket.answers
+            );
+            assert!(
+                ticket.answers[0].contains("!ticket status team")
+                    && ticket.answers[0].contains("!ticket status user")
+                    && ticket.answers[0].contains("!ticket status owner"),
+                "{:?}",
+                ticket.answers
+            );
+        }
+
+        assert!(
+            s.list_alerts(10).is_empty(),
+            "Discord delivered the warning"
+        );
+
+        // Simulate channel still unconfirmed on a second auto-routing attempt: warning is deduplicated.
+        discord.ticket.lock().unwrap().parent = "9001".into();
+        route_batch(&discord.http, s, gid, cid, &[reply(502, 7)]).await;
+        assert_eq!(saved_status(s, "1", ch), Some(QueueStatus::WaitingTeam));
+        assert_eq!(discord.ticket.lock().unwrap().answers.len(), 1);
+
+        // Once a move confirms, status updates and the dedup flag resets.
+        discord.ticket.lock().unwrap().readable = true;
+        discord.ticket.lock().unwrap().parent = "9001".into();
+        route_batch(&discord.http, s, gid, cid, &[reply(503, 7)]).await;
+        assert_eq!(saved_status(s, "1", ch), Some(QueueStatus::WaitingUser));
+        assert!(!reconciliation_notified(ch));
+        forget_channel(ch);
+    }
+
+    #[tokio::test]
+    async fn rejected_warning_falls_back_to_one_guild_alert_until_repaired() {
+        let ch = 9_000_041;
+        let db = TempDb::new("reconcile-alert");
+        let s = &db.store;
+        moving_cfg().save_for_guild(s, "1").unwrap();
+        s.remember_ticket("1", ch, 42).unwrap();
+        save_state(s, "1", ch, 42, QueueStatus::WaitingTeam);
+        let discord = MovingDiscord::start(
+            ch,
+            &[Edit::Delayed, Edit::Delayed, Edit::LostAck, Edit::Unknown],
+        )
+        .await;
+        discord.ticket.lock().unwrap().reject_messages = true;
+        let gid = GuildId::new(1);
+        let cid = ChannelId::new(ch);
+        route_batch(&discord.http, s, gid, cid, &[reply(601, 7)]).await;
+        assert_eq!(saved_status(s, "1", ch), Some(QueueStatus::WaitingTeam));
+        let alerts = s.list_alerts_for_scopes(&["guild:1".into()], 10);
+        assert_eq!(alerts.len(), 1);
+        let alert = &alerts[0];
+        assert!(!alert.read);
+        assert_eq!(alert.kind, "ticket_category_unconfirmed");
+        assert_eq!(alert.severity, "warn");
+        assert_eq!(alert.href, "/servers/1?tab=tickets");
+        assert_eq!(alert.meta["channel"], ch.to_string());
+        assert!(alert.body.contains("!ticket status team"));
+        assert!(!alert.body.contains("Missing Permissions"));
+        assert!(s
+            .list_alerts_for_scopes(&["guild:2".into(), "operator".into()], 10)
+            .is_empty());
+
+        // The next opener reply does not change WaitingTeam. Repeated errors
+        // must not flood the inbox or keep trying to post in the channel.
+        route_batch(&discord.http, s, gid, cid, &[customer_reply(602, 42)]).await;
+        discord.ticket.lock().unwrap().parent = "9001".into();
+        route_batch(&discord.http, s, gid, cid, &[reply(603, 7)]).await;
+        assert_eq!(discord.ticket.lock().unwrap().answers.len(), 1);
+        assert_eq!(s.list_alerts(10).len(), 1);
+
+        // A confirmed placement resets suppression for the next incident.
+        discord.ticket.lock().unwrap().parent = "9001".into();
+        route_batch(&discord.http, s, gid, cid, &[reply(604, 7)]).await;
+        assert_eq!(saved_status(s, "1", ch), Some(QueueStatus::WaitingUser));
+        assert!(!reconciliation_notified(ch));
+        route_batch(&discord.http, s, gid, cid, &[customer_reply(605, 42)]).await;
+        assert_eq!(s.list_alerts(10).len(), 2);
+        assert_eq!(discord.ticket.lock().unwrap().answers.len(), 2);
+        forget_channel(ch);
+    }
+
+    #[tokio::test]
+    async fn rejected_manual_warning_also_reaches_the_dashboard() {
+        for (ch, target) in [
+            (9_000_042, QueueStatus::WaitingUser),
+            (9_000_043, QueueStatus::WaitingTeam),
+        ] {
+            let db = TempDb::new("manual-alert");
+            let s = &db.store;
+            moving_cfg().save_for_guild(s, "1").unwrap();
+            s.remember_ticket("1", ch, 42).unwrap();
+            save_state(s, "1", ch, 42, QueueStatus::WaitingTeam);
+            let discord = MovingDiscord::start(ch, &[Edit::Unknown]).await;
+            {
+                let mut ticket = discord.ticket.lock().unwrap();
+                ticket.reject_messages = true;
+                ticket.parent = "9003".into();
+            }
+            let mut message = Message::default();
+            message.author.id = UserId::new(7);
+            message.id = serenity::all::MessageId::new(701);
+            message.channel_id = ChannelId::new(ch);
+            message.guild_id = Some(GuildId::new(1));
+            let guard = ChannelGuard::try_acquire(ch).unwrap();
+            run_command(
+                &discord.http,
+                s,
+                &message,
+                GuildId::new(1),
+                StatusCommand::Set(target),
+                &guard,
+            )
+            .await;
+            assert_eq!(saved_status(s, "1", ch), Some(QueueStatus::WaitingTeam));
+            assert_eq!(s.list_alerts_for_scopes(&["guild:1".into()], 10).len(), 1);
+            drop(guard);
+            forget_channel(ch);
+        }
+    }
+
+    #[tokio::test]
+    async fn unconfirmed_move_is_flagged_and_not_reported_as_done() {
+        let (said, status, _) = command_with_edit(9_000_032, &[Edit::Unknown]).await;
+        assert!(said.contains("Could not confirm"), "{said}");
+        assert!(!said.contains("set to"), "{said}");
+        assert_eq!(status, Some(QueueStatus::WaitingTeam));
+    }
+
+    /// Config store whose writes always fail.
+    struct FailingStore;
+
+    impl ConfigStore for FailingStore {
+        fn get_config_blob(&self, _key: &str) -> Option<String> {
+            None
+        }
+        fn set_config_blob(&self, _key: &str, _json: &str) -> Result<(), String> {
+            Err("disk full".into())
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_save_moves_back_to_the_original_category_or_is_flagged() {
+        let cases: [(u64, &'static [Edit], bool); 4] = [
+            (9_000_033, &[Edit::LostAck, Edit::LostAck], false),
+            (9_000_034, &[Edit::LostAck, Edit::Rejected], true),
+            (9_000_035, &[Edit::LostAck, Edit::Unknown], true),
+            (9_000_037, &[Edit::LostAck, Edit::Delayed], true),
+        ];
+        for (ch, script, flagged) in cases {
+            let discord = MovingDiscord::start(ch, script).await;
+            let err = apply_status(
+                &discord.http,
+                &FailingStore,
+                GuildId::new(1),
+                ChannelId::new(ch),
+                &moving_cfg(),
+                "42",
+                "",
+                QueueStatus::WaitingUser,
+                None,
+            )
+            .await
+            .unwrap_err();
+            assert!(err.to_string().contains("state save failed"), "{err}");
+            assert_eq!(
+                matches!(err, ApplyError::NeedsReconciliation(_)),
+                flagged,
+                "{err}"
+            );
+            let ticket = discord.ticket.lock().unwrap();
+            assert_eq!(ticket.moves, ["9002", "9001"]);
+            if !flagged {
+                assert_eq!(ticket.parent, "9001");
+            }
         }
     }
 

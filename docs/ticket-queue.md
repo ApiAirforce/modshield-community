@@ -70,6 +70,10 @@ remove is not handled.
 
 ## Notes
 
+- If Discord cannot confirm a move and the bot cannot warn the ticket
+  channel, check **Alerts** in the dashboard. Use the channel ID in the
+  alert to find the ticket in Discord, then run `!ticket status team`,
+  `!ticket status user` or `!ticket status owner` to confirm its queue.
 - Moving a ticket only changes its category. Channel permissions are never
   changed or synced with the category.
 - Tickets opened before the queue was enabled are not moved automatically.
