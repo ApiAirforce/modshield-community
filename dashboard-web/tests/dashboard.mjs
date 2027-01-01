@@ -55,6 +55,8 @@ let managerVerified = false;
 const alertQueries = [];
 const countQueries = [];
 const alertPosts = [];
+// Every alert request needs both: the new cursors and protected ticket warnings.
+const alertOptIn = {cursor_version:"2", ticket_alerts:"1"};
 // State of the "sparse" list: a Discord check is still open, the team role grants read access.
 let openChecks = false;
 let teamRole = false;
@@ -97,8 +99,10 @@ async function respond(route) {
   }
   if (/^\/api\/alerts(\/|$)/.test(path)) {
     const query = Object.fromEntries(url.searchParams);
-    // Without this opt-in the server hides protected warnings and keeps the old cursors.
-    if (query.cursor_version !== "2") errors.push(request.method() + " " + path + " without cursor_version=2");
+    // Without both parameters the server hides protected warnings like for an old dashboard.
+    for (const [name, value] of Object.entries(alertOptIn)) {
+      if (query[name] !== value) errors.push(`${request.method()} ${path} without ${name}=${value}`);
+    }
     if (request.method() === "POST") alertPosts.push({path, ...query});
     else (path === "/api/alerts" ? alertQueries : countQueries).push(query);
   }
@@ -171,7 +175,14 @@ async function respond(route) {
       next_cursor:more ? prefix + end.created_unix + ":" + end.id : null, can_mark_all:false});
   }
   if (path === "/api/alerts") return send({alerts:[protectedAlert, ordinaryAlert], verification_start:3, can_mark_all:olderUnread || !ordinaryAlert.read || protectedAlert.can_acknowledge});
+  if (path === "/api/alerts/notice/read" && request.method() === "POST") {
+    ordinaryAlert.read = true;
+    return send({ok:true});
+  }
   if (path === "/api/alerts/ticket/read" && request.method() === "POST") {
+    // A protected warning needs its exact scope, anything else answers like a missing alert.
+    const scope = paginated ? "guild:999123" : protectedAlert.scope;
+    if (url.searchParams.get("scope") !== scope) return send({error:"Alert not found"}, 404);
     if (paginated === "sparse") {
       // An invisible alert answers like a missing one. 503 needs read access and an open check.
       if (!teamRole) return send({error:"Alert not found"}, 404);
@@ -377,7 +388,7 @@ try {
   const pending = page.getByRole("button",{name:"Mark read", exact:true});
   await pending.first().click();
   await page.getByText("You cannot acknowledge this alert",{exact:true}).waitFor();
-  assert.deepEqual(alertPosts.at(-1), {path:"/api/alerts/ticket/read", cursor_version:"2"});
+  assert.deepEqual(alertPosts.at(-1), {path:"/api/alerts/ticket/read", ...alertOptIn, scope:"guild:123"});
   assert.equal(await pending.count(), 2);
   // A refresh after the server refused a stale permission removes only the
   // protected control. The ordinary notification can still be marked read.
@@ -400,11 +411,11 @@ try {
   });
   assert.equal(olderUnread,false);
   assert.equal(partialOrder,"3");
-  assert.deepEqual(alertPosts.at(-1), {path:"/api/alerts/read-all", cursor_version:"2", start:"3"});
+  assert.deepEqual(alertPosts.at(-1), {path:"/api/alerts/read-all", ...alertOptIn, start:"3"});
   const incompleteNotice = page.getByText(/Alerts there may still be unread/);
   await incompleteNotice.waitFor();
   // The reload after a partial update keeps the start position of that update.
-  assert.deepEqual(alertQueries.at(-1), {limit:"100", cursor_version:"2", start:"3"});
+  assert.deepEqual(alertQueries.at(-1), {limit:"100", ...alertOptIn, start:"3"});
   const retryCheck = page.getByRole("button",{name:"Verify access and mark read",exact:true});
   assert.equal(await retryCheck.count(),0);
   assert.match(await page.getByText("Check ticket placement",{exact:true}).locator("xpath=ancestor::li[1]").innerText(), /unread/i);
@@ -462,7 +473,7 @@ try {
   };
   const pageOne = page.getByText("Page 1",{exact:true});
   const pageTwo = page.getByText("Page 2",{exact:true});
-  const freshList = {limit:"100", cursor_version:"2"};
+  const freshList = {limit:"100", ...alertOptIn};
   const secondPage = {...freshList, after:"v2:4:visible:1240:notice-93"};
   // The warning of server 999123 is verified at position 4 and still unchecked at position 5.
   const serverWarning = page.getByRole("listitem").filter({has:warningTitle, hasText:"guild:999123"});
@@ -549,21 +560,28 @@ try {
   await retryCheck.waitFor({state:"detached"});
   await pendingAccess.waitFor({state:"detached"});
   assert.equal(protectedAlert.read,true);
+  assert.deepEqual(alertPosts.at(-1), {path:"/api/alerts/ticket/read", ...alertOptIn, scope:"guild:999123"});
   await page.setViewportSize(priorViewport);
 
   // An open check without any visible warning must not look like an empty inbox, neither in
   // the overview nor for the selected server. The counter says that it is incomplete.
   const dashboardNav = page.getByRole("navigation",{name:"Dashboard"});
-  const countIncomplete = dashboardNav.getByLabel("Alert count incomplete",{exact:true});
+  // Waits until aria-describedby of the Alerts link resolves to this text, "" means no description.
+  const alertsDescription = expected => page.waitForFunction(text => {
+    const link = document.querySelector('nav[aria-label="Dashboard"] a[href="/alerts"]');
+    const ids = (link?.getAttribute("aria-describedby") ?? "").split(/\s+/).filter(Boolean);
+    return !!link && ids.map(id => document.getElementById(id)?.textContent.trim() ?? "").join(" ") === text;
+  }, expected);
   const emptyInbox = page.getByText("No alerts yet",{exact:true});
   paginated = "sparse";
   openChecks = true;
   await page.goto(origin + "/alerts");
   await page.getByText(/Select a server to check it separately/).waitFor();
   assert.equal(await emptyInbox.count(),0);
-  await countIncomplete.waitFor({state:"attached"});
-  assert.equal(await countIncomplete.evaluate(el => el.closest("a")?.getAttribute("href")), "/alerts");
-  assert.deepEqual(countQueries.at(-1), {cursor_version:"2"});
+  await alertsDescription("Alert count incomplete");
+  // The status must not replace the name of the link.
+  assert.equal(await dashboardNav.getByRole("link",{name:/^Alerts/}).count(),1);
+  assert.deepEqual(countQueries.at(-1), alertOptIn);
   await serverFilter.selectOption("999123");
   await pendingAccess.waitFor();
   assert.equal(await emptyInbox.count(),0);
@@ -577,10 +595,15 @@ try {
   // repeated. After the role is removed the stale entry answers like a missing one.
   teamRole = true;
   openChecks = true;
-  await refreshAlerts.click();
+  await page.goto(origin + "/alerts");
+  // The known part of the count stays in the link name, the description adds the status.
+  await dashboardNav.getByRole("link",{name:/^Alerts\s*1/}).waitFor();
+  await alertsDescription("Alert count incomplete");
   await retryCheck.click();
   await page.getByText("Discord access check is still pending",{exact:true}).waitFor();
   assert.equal(await retryCheck.count(),1);
+  // No server is selected here, so the scope comes from the alert itself.
+  assert.deepEqual(alertPosts.at(-1), {path:"/api/alerts/ticket/read", ...alertOptIn, scope:"guild:999123"});
   teamRole = false;
   openChecks = false;
   await retryCheck.click();
@@ -591,9 +614,19 @@ try {
 
   // A complete count shows its number without the incomplete status.
   paginated = false;
+  ordinaryAlert.read = false;
   await page.goto(origin + "/alerts");
-  await dashboardNav.locator('a[href="/alerts"]').getByText("2",{exact:true}).waitFor();
-  assert.equal(await countIncomplete.count(),0);
+  await dashboardNav.getByRole("link",{name:/^Alerts\s*2$/}).waitFor();
+  await alertsDescription("");
+
+  // An ordinary alert sends its scope too, URL-encoded.
+  const [confirmation] = await Promise.all([
+    page.waitForRequest(r => new URL(r.url()).pathname === "/api/alerts/notice/read"),
+    pending.click(),
+  ]);
+  assert.match(confirmation.url(), /[?&]scope=guild%3A123(&|$)/);
+  await pending.waitFor({state:"detached"});
+  assert.deepEqual(alertPosts.at(-1), {path:"/api/alerts/notice/read", ...alertOptIn, scope:"guild:123"});
   await nav("Servers");
   await heading("Servers");
   await width("servers");

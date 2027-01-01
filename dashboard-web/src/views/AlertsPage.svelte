@@ -56,6 +56,8 @@
   let verificationStart = $state<number | undefined>(undefined);
   let incomplete = $state(false);
   const pageSize = 100;
+  // cursor_version selects the new cursors, ticket_alerts includes protected ticket warnings.
+  const optIn = { cursor_version: "2", ticket_alerts: "1" };
   let err = $state<string | null>(null);
   let seq = 0;
 
@@ -64,8 +66,7 @@
     loading = true;
     err = null;
     incomplete = partial;
-    // Without the opt-in the server keeps sending the old cursors.
-    const params = new URLSearchParams({ limit: String(pageSize), cursor_version: "2" });
+    const params = new URLSearchParams({ limit: String(pageSize), ...optIn });
     if (keepOrder && verificationStart !== undefined) params.set("start", String(verificationStart));
     if (server) params.set("guild", server);
     if (history.length) params.set("after", history[history.length - 1]);
@@ -107,17 +108,18 @@
     };
   });
 
-  async function acknowledge(id?: string) {
+  async function acknowledge(alert?: Alert) {
     if (loading) return;
     const my = ++seq;
     loading = true;
     err = null;
-    // Only v2 requests may confirm protected ticket warnings.
-    const params = new URLSearchParams({ cursor_version: "2" });
-    if (id === undefined && verificationStart !== undefined) params.set("start", String(verificationStart));
-    const path = id === undefined
-      ? "/api/alerts/read-all"
-      : `/api/alerts/${encodeURIComponent(id)}/read`;
+    const params = new URLSearchParams(optIn);
+    // The server confirms a protected warning only for its exact scope.
+    if (alert) params.set("scope", alert.scope);
+    else if (verificationStart !== undefined) params.set("start", String(verificationStart));
+    const path = alert
+      ? `/api/alerts/${encodeURIComponent(alert.id)}/read`
+      : "/api/alerts/read-all";
     const result = await api<{ incomplete?: boolean }>(path + "?" + params.toString(), { method: "POST" });
     if (my !== seq) return;
     if (!result.ok) {
@@ -255,7 +257,7 @@
                   variant="ghost"
                   class="h-auto min-h-8 whitespace-normal py-1.5 text-center [overflow-wrap:anywhere]"
                   disabled={loading}
-                  onclick={() => void acknowledge(a.id)}
+                  onclick={() => void acknowledge(a)}
                 >
                   {a.can_retry_check ? "Verify access and mark read" : "Mark read"}
                 </Button>

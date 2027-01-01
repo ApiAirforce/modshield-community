@@ -35,7 +35,7 @@
     let shown = 0;
     async function loadUnread() {
       const turn = ++sent;
-      const r = await api<{ unread?: number; verification_pending?: boolean }>("/api/alerts/unread-count?cursor_version=2");
+      const r = await api<{ unread?: number; verification_pending?: boolean }>("/api/alerts/unread-count?cursor_version=2&ticket_alerts=1");
       // A slow answer must not replace a newer one.
       if (!active || turn < shown) return;
       shown = turn;
@@ -102,7 +102,7 @@
           {#each links as link}
             {@const issue = link.name === "Alerts" ? countIssue : ""}
             <a href={link.href} aria-current={selected(link.href) ? "page" : undefined}
-              aria-label={issue ? "Alert count incomplete" : undefined} title={issue || undefined}
+              aria-describedby={issue ? "nav-alert-count-note" : undefined} title={issue || undefined}
               class={cn("flex shrink-0 items-center gap-1.5 rounded-md px-2 py-1.5 text-sm sm:px-3",
                 selected(link.href) ? "bg-secondary text-foreground" : "text-muted-foreground hover:bg-secondary hover:text-foreground")}>
               {#if link.name === "Alerts"}<Bell class="hidden size-3.5 sm:block" />{/if}
@@ -114,6 +114,8 @@
               {/if}
             </a>
           {/each}
+          <!-- Outside the link, so its name stays "Alerts" plus the badge. -->
+          {#if countIssue}<span id="nav-alert-count-note" hidden>Alert count incomplete</span>{/if}
         </nav>
         <button bind:this={trigger} class="flex h-8 items-center gap-2 rounded-md border px-2.5 text-sm text-muted-foreground hover:text-foreground"
           onclick={() => searching = true} aria-label="Search servers and settings" aria-haspopup="dialog" aria-keyshortcuts="Control+k Meta+k">

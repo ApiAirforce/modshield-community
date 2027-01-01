@@ -2901,10 +2901,25 @@ fn alert_scopes_for_session(st: &AppState, s: &Session) -> Vec<String> {
     scopes
 }
 
-// Only these clients handle page_reset and pending checks, so only they get
-// ticket warnings. A missing or unknown version is an ordinary older client.
+// Only these clients handle page_reset. A missing or unknown version is an
+// ordinary older client.
 fn is_v2_client(q: &HashMap<String, String>) -> bool {
     q.get("cursor_version").is_some_and(|v| v == "2")
+}
+
+// Ticket warnings also need a client that handles pending checks and names
+// the scope of an alert it acknowledges. The cursor alone doesn't say so.
+fn takes_ticket_alerts(q: &HashMap<String, String>) -> bool {
+    is_v2_client(q) && q.get("ticket_alerts").is_some_and(|v| v == "1")
+}
+
+// A selector only narrows the scopes of a session. It never adds one.
+fn select_scopes(scopes: &[String], selected: Option<&str>) -> Vec<String> {
+    scopes
+        .iter()
+        .filter(|scope| selected.is_none_or(|wanted| wanted == scope.as_str()))
+        .cloned()
+        .collect()
 }
 
 async fn list_alerts(
@@ -2945,26 +2960,20 @@ async fn list_alerts(
     // beyond the deadline of the multi-server lookup. Only existing scopes
     // are eligible, and a filter never grants access.
     let requested = q.get("guild").map(|id| format!("guild:{id}"));
-    let (current, verified) = if v2_client {
-        let mut candidates = alert_scopes_for_session(&st, &s);
-        let query = if let Some(selected) = &requested {
-            candidates.retain(|scope| scope == selected);
+    let (current, scopes, verified) = if takes_ticket_alerts(&q) {
+        let query = if requested.is_some() {
             AlertQuery::Scoped
         } else {
             AlertQuery::Inbox
         };
-        verify_and_refresh(&st, &headers, &s, candidates, query, start).await?
+        verify_and_refresh(&st, &headers, &s, requested.as_deref(), query, start).await?
     } else {
-        (s, AlertAuthority::default())
+        let scopes = alert_scopes_for_session(&st, &s);
+        (s, scopes, AlertAuthority::default())
     };
-    let scopes = alert_scopes_for_session(&st, &current);
-    // Filter the refreshed scopes, not the candidates from before the await.
-    // A team joined meanwhile belongs in the rows and the cursor, or neither.
-    let page_scopes: Vec<String> = scopes
-        .iter()
-        .filter(|scope| requested.as_ref().is_none_or(|wanted| wanted == *scope))
-        .cloned()
-        .collect();
+    // Filter the refreshed scopes, not those from before the check. A team
+    // joined meanwhile belongs in the rows and the cursor, or neither.
+    let page_scopes = select_scopes(&scopes, requested.as_deref());
     // Evaluate visibility once per request. Rows and fingerprint share this
     // snapshot, which is independent of the stored alert rows.
     let visible: std::collections::BTreeMap<&str, bool> = page_scopes
@@ -3051,13 +3060,12 @@ async fn alerts_unread_count(
     Query(q): Query<HashMap<String, String>>,
 ) -> ApiResult {
     let s = require_session(&st, &headers)?;
-    let (current, verified) = if is_v2_client(&q) {
-        let scopes = alert_scopes_for_session(&st, &s);
-        verify_and_refresh(&st, &headers, &s, scopes, AlertQuery::Count, None).await?
+    let (current, scopes, verified) = if takes_ticket_alerts(&q) {
+        verify_and_refresh(&st, &headers, &s, None, AlertQuery::Count, None).await?
     } else {
-        (s, AlertAuthority::default())
+        let scopes = alert_scopes_for_session(&st, &s);
+        (s, scopes, AlertAuthority::default())
     };
-    let scopes = alert_scopes_for_session(&st, &current);
     let unread = st.store.scoped_unread(&scopes);
     let n = visible_alerts(&st, &current, &scopes, unread, &verified).len();
     let verification_pending = !verified.pending.is_empty();
@@ -3300,56 +3308,88 @@ impl AlertReads<'_> {
 
 #[derive(Default)]
 struct AlertAuthority {
-    // False by default: without a v2 check no ticket warning is visible or
-    // writable, not even through a team role.
+    // False by default: without a check for a client that takes ticket alerts
+    // no warning is visible or writable, not even through a team role.
     tickets: bool,
     start: usize,
     granted: HashMap<String, String>,
+    // Every server with a final answer, including a refusal.
+    checked: std::collections::HashSet<String>,
     // Only candidates whose check timed out or never completed. This is
     // display state for a scoped retry, never authorization for a write.
     pending: std::collections::HashSet<String>,
 }
 
-// Map a guild to its verified Discord identity, scoped to this request only.
-// Never hold a storage lock across a Discord call. Outages and timeouts must
-// leave unverified alerts unread without blocking ordinary notifications.
-async fn live_alert_managers(
+// The linked Discord identities and the servers where only a live check can
+// settle the ticket access of this session. Both are empty if the bot can't
+// check at all.
+fn plan_alert_checks(
     st: &AppState,
     session: &Session,
-    scopes: std::collections::BTreeSet<String>,
-) -> AlertAuthority {
-    verify_alert_servers(
-        st,
-        session,
-        scopes.into_iter().collect(),
-        AlertQuery::Scoped,
-        None,
-    )
-    .await
+    scopes: &[String],
+) -> (Vec<String>, Vec<String>) {
+    if scopes.is_empty() || st.bot_token.is_empty() {
+        return Default::default();
+    }
+    let users: Vec<_> = st
+        .store
+        .get_account(&session.account_id)
+        .map(|account| account.identities)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|i| {
+            i.provider == "discord" && i.provider_user_id.parse::<u64>().is_ok_and(|id| id > 0)
+        })
+        .map(|i| i.provider_user_id)
+        .collect();
+    if users.is_empty() {
+        return Default::default();
+    }
+    let mut servers: Vec<_> = scopes
+        .iter()
+        .filter_map(|scope| {
+            let guild = scope.strip_prefix("guild:")?;
+            (session.manages(guild)
+                && !team_can_ack(st, session, guild)
+                && guild.parse::<u64>().is_ok_and(|id| id > 0))
+            .then(|| guild.to_owned())
+        })
+        .collect();
+    servers.sort_unstable();
+    servers.dedup();
+    (users, servers)
 }
 
 // Roles, scopes and the session itself can change while Discord answers.
-// Continue with the refreshed session, and keep only those open checks that
-// could still give it access.
+// Continue with the refreshed session and all of its scopes. Plan again for
+// them: a server that needs a check only now, for example after losing a
+// moderator role, is as open as one whose check didn't finish.
 async fn verify_and_refresh(
     st: &AppState,
     headers: &HeaderMap,
     session: &Session,
-    scopes: Vec<String>,
+    selected: Option<&str>,
     query: AlertQuery,
     start: Option<usize>,
-) -> Result<(Session, AlertAuthority), (StatusCode, Json<Value>)> {
+) -> Result<(Session, Vec<String>, AlertAuthority), (StatusCode, Json<Value>)> {
+    let scopes = select_scopes(&alert_scopes_for_session(st, session), selected);
     let mut verified = verify_alert_servers(st, session, scopes, query, start).await;
     let current = require_session(st, headers)?;
     if current.account_id != session.account_id {
         return Err(deny(StatusCode::FORBIDDEN, "session changed"));
     }
-    verified
-        .pending
-        .retain(|guild| current.manages(guild) && !team_can_ack(st, &current, guild));
-    Ok((current, verified))
+    let scopes = alert_scopes_for_session(st, &current);
+    let (_, servers) = plan_alert_checks(st, &current, &select_scopes(&scopes, selected));
+    verified.pending = servers
+        .into_iter()
+        .filter(|guild| !verified.checked.contains(guild))
+        .collect();
+    Ok((current, scopes, verified))
 }
 
+// Map a guild to its verified Discord identity, scoped to this request only.
+// Never hold a storage lock across a Discord call. Outages and timeouts must
+// leave unverified alerts unread without blocking ordinary notifications.
 async fn verify_alert_servers(
     st: &AppState,
     session: &Session,
@@ -3362,44 +3402,16 @@ async fn verify_alert_servers(
         tickets: true,
         ..Default::default()
     };
-    if scopes.is_empty() || st.bot_token.is_empty() {
-        return verified;
-    }
-    let Some(account) = st.store.get_account(&session.account_id) else {
-        return verified;
-    };
-    let users: Vec<_> = account
-        .identities
-        .iter()
-        .filter(|i| {
-            i.provider == "discord" && i.provider_user_id.parse::<u64>().is_ok_and(|id| id > 0)
-        })
-        .map(|i| i.provider_user_id.as_str())
-        .collect();
-    if users.is_empty() {
+    // Plan the same reads for empty, read, unread and hidden histories.
+    // Rotate only eligible servers. No alert row influences the schedule.
+    let (users, mut candidates) = plan_alert_checks(st, session, &scopes);
+    if candidates.is_empty() {
         return verified;
     }
     let auth = format!("Bot {}", st.bot_token);
     let origin = DISCORD_API;
     #[cfg(test)]
     let origin = st.alert_origin.as_deref().unwrap_or(origin);
-    let mut candidates: Vec<_> = scopes
-        .into_iter()
-        .filter_map(|scope| {
-            let guild = scope.strip_prefix("guild:")?;
-            (session.manages(guild)
-                && !team_can_ack(st, session, guild)
-                && guild.parse::<u64>().is_ok_and(|id| id > 0))
-            .then(|| guild.to_owned())
-        })
-        .collect();
-    // Plan the same reads for empty, read, unread and hidden histories.
-    // Rotate only eligible servers. No alert row influences the schedule.
-    candidates.sort_unstable();
-    candidates.dedup();
-    if candidates.is_empty() {
-        return verified;
-    }
     let actor = session
         .impersonator_id
         .as_deref()
@@ -3482,7 +3494,7 @@ async fn verify_alert_servers(
                             continue;
                         }
                     };
-                    if member["user"]["id"].as_str() != Some(*user)
+                    if member["user"]["id"].as_str() != Some(user.as_str())
                         || !member["roles"]
                             .as_array()
                             .is_some_and(|assigned| assigned.iter().all(Value::is_string))
@@ -3536,6 +3548,7 @@ async fn verify_alert_servers(
         while let Some(result) = results.next().await {
             if let Some((guild, uid)) = result {
                 verified.pending.remove(&guild);
+                verified.checked.insert(guild.clone());
                 if let Some(uid) = uid {
                     verified.granted.insert(guild, uid);
                 }
@@ -3582,34 +3595,43 @@ async fn alert_mark_read(
     Query(q): Query<HashMap<String, String>>,
 ) -> ApiResult {
     let s = require_session(&st, &headers)?;
+    // The check depends on the request and the session alone. Looking up the
+    // alert first would tell from the delay whether a hidden one exists.
+    let selected = q
+        .get("scope")
+        .map(String::as_str)
+        .filter(|scope| scope.starts_with("guild:") && takes_ticket_alerts(&q));
+    let (current, scopes, verified) = if selected.is_some() {
+        verify_and_refresh(&st, &headers, &s, selected, AlertQuery::Scoped, None).await?
+    } else {
+        let scopes = alert_scopes_for_session(&st, &s);
+        (s, scopes, AlertAuthority::default())
+    };
+    // The one scope whose ticket warnings are visible to this request.
+    let ticket_scope = selected.filter(|scope| {
+        scope
+            .strip_prefix("guild:")
+            .is_some_and(|guild| can_view_ticket_alerts(&st, &current, guild, &verified))
+    });
     // A missing alert and one that is not visible must look the same.
-    let missing = || deny(StatusCode::NOT_FOUND, "alert not found");
-    let alert = st.store.get_alert(&id).ok_or_else(missing)?;
-    let ticket = alert.kind == "ticket_category_unconfirmed";
-    if (ticket && !is_v2_client(&q)) || !alert_scopes_for_session(&st, &s).contains(&alert.scope) {
-        return Err(missing());
-    }
-    if ticket {
-        let verified = live_alert_managers(&st, &s, [alert.scope.clone()].into()).await;
-        // Decide with the refreshed session. Access may have been revoked
-        // during the check, and an open check alone grants no read access.
-        let current = require_session(&st, &headers)?;
-        let guild = alert.scope.strip_prefix("guild:").unwrap_or_default();
-        if current.account_id != s.account_id
-            || !alert_scopes_for_session(&st, &current).contains(&alert.scope)
-            || !can_view_ticket_alerts(&st, &current, guild, &verified)
-        {
-            return Err(missing());
-        }
-        if !can_ack_alert(&st, &current, &alert, &verified) {
-            if verified.pending.contains(guild) && current.manages(guild) {
-                return Err(deny(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "Discord access could not be verified. Please try again.",
-                ));
-            }
+    let alert = st
+        .store
+        .get_alert(&id)
+        .filter(|a| {
+            scopes.contains(&a.scope)
+                && (a.kind != "ticket_category_unconfirmed"
+                    || ticket_scope == Some(a.scope.as_str()))
+        })
+        .ok_or_else(|| deny(StatusCode::NOT_FOUND, "alert not found"))?;
+    if !can_ack_alert(&st, &current, &alert, &verified) {
+        // Only a visible warning gets here, and only its server was checked.
+        if verified.pending.is_empty() {
             return Err(deny(StatusCode::FORBIDDEN, "not your alert"));
         }
+        return Err(deny(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Discord access could not be verified. Please try again.",
+        ));
     }
     st.store
         .mark_alert_read(&id, true)
@@ -3623,14 +3645,13 @@ async fn alerts_read_all(
     Query(q): Query<HashMap<String, String>>,
 ) -> ApiResult {
     let s = require_session(&st, &headers)?;
-    let (current, verified) = if is_v2_client(&q) {
-        let scopes = alert_scopes_for_session(&st, &s);
+    let (current, scopes, verified) = if takes_ticket_alerts(&q) {
         let start = q.get("start").and_then(|v| v.parse::<usize>().ok());
-        verify_and_refresh(&st, &headers, &s, scopes, AlertQuery::Acknowledge, start).await?
+        verify_and_refresh(&st, &headers, &s, None, AlertQuery::Acknowledge, start).await?
     } else {
-        (s, AlertAuthority::default())
+        let scopes = alert_scopes_for_session(&st, &s);
+        (s, scopes, AlertAuthority::default())
     };
-    let scopes = alert_scopes_for_session(&st, &current);
     let n = st
         .store
         .mark_scopes_read(&scopes, |a| can_ack_alert(&st, &current, a, &verified))
@@ -9697,7 +9718,7 @@ mod tests {
         put_session(&st, "alerts-default", session.clone());
         let mut headers = HeaderMap::new();
         headers.insert(header::COOKIE, "session=alerts-default".parse().unwrap());
-        let scoped = |id: &str| alert_query(&[V2, ("guild", id)]);
+        let scoped = |id: &str| tickets_query(&[("guild", id)]);
         for id in 100..105 {
             st.store
                 .push_alert(&Alert {
@@ -9757,7 +9778,7 @@ mod tests {
         assert_eq!(retried["alerts"][0]["id"], "warning-104");
         assert_eq!(member_hits.load(Ordering::SeqCst), 2);
 
-        let all = list_alerts(State(st.clone()), headers.clone(), alert_query(&[V2]))
+        let all = list_alerts(State(st.clone()), headers.clone(), tickets_query(&[]))
             .await
             .unwrap()
             .0;
@@ -9768,7 +9789,7 @@ mod tests {
             .unwrap()
             .iter()
             .any(|a| a["id"] == "warning-104"));
-        let count = alerts_unread_count(State(st.clone()), headers.clone(), alert_query(&[V2]))
+        let count = alerts_unread_count(State(st.clone()), headers.clone(), tickets_query(&[]))
             .await
             .unwrap()
             .0;
@@ -9777,7 +9798,7 @@ mod tests {
 
         // Hidden bulk rows cannot consume the scoped quota of the empty server.
         allowed.store(false, Ordering::SeqCst);
-        let all = list_alerts(State(st.clone()), headers.clone(), alert_query(&[V2]))
+        let all = list_alerts(State(st.clone()), headers.clone(), tickets_query(&[]))
             .await
             .unwrap()
             .0;
@@ -9801,7 +9822,7 @@ mod tests {
         assert_eq!(empty["verification_pending"], false);
         assert_eq!(empty["alerts"], json!([]));
         allowed.store(true, Ordering::SeqCst);
-        let ack = alerts_read_all(State(st.clone()), headers, alert_query(&[V2]))
+        let ack = alerts_read_all(State(st.clone()), headers, tickets_query(&[]))
             .await
             .unwrap()
             .0;
@@ -9823,7 +9844,7 @@ mod tests {
         let inbox = list_alerts(
             State(two_st.clone()),
             two_headers.clone(),
-            alert_query(&[V2]),
+            tickets_query(&[]),
         )
         .await
         .unwrap()
@@ -9837,7 +9858,7 @@ mod tests {
             State(two_st.clone()),
             two_headers.clone(),
             Path("warning-101".into()),
-            alert_query(&[V2]),
+            tickets_query(&[("scope", "guild:101")]),
         )
         .await
         .unwrap()
@@ -9851,7 +9872,7 @@ mod tests {
                 State(two_st.clone()),
                 two_headers.clone(),
                 Path("warning-100".into()),
-                alert_query(&[V2])
+                tickets_query(&[("scope", "guild:100")])
             )
             .await
             .unwrap_err()
@@ -9901,7 +9922,7 @@ mod tests {
         let mut many_headers = HeaderMap::new();
         many_headers.insert(header::COOKIE, "session=many-linked".parse().unwrap());
         st.alert_budget = Arc::new(AlertBudget::default());
-        let inbox = list_alerts(State(st.clone()), many_headers.clone(), alert_query(&[V2]))
+        let inbox = list_alerts(State(st.clone()), many_headers.clone(), tickets_query(&[]))
             .await
             .unwrap()
             .0;
@@ -9911,7 +9932,7 @@ mod tests {
             State(st.clone()),
             many_headers.clone(),
             Path("warning-100".into()),
-            alert_query(&[V2]),
+            tickets_query(&[("scope", "guild:100")]),
         )
         .await
         .unwrap()
@@ -9932,7 +9953,7 @@ mod tests {
         st.store.mark_alert_read("warning-100", false).unwrap();
         let held = st.alert_budget.active.try_acquire_many(4).unwrap();
         let stale_count =
-            alerts_unread_count(State(st.clone()), many_headers.clone(), alert_query(&[V2]));
+            alerts_unread_count(State(st.clone()), many_headers.clone(), tickets_query(&[]));
         tokio::pin!(stale_count);
         assert!(futures_util::FutureExt::now_or_never(stale_count.as_mut()).is_none());
         let selected = list_alerts(State(st.clone()), many_headers.clone(), scoped("100"))
@@ -9948,7 +9969,7 @@ mod tests {
             State(st.clone()),
             many_headers,
             Path("warning-100".into()),
-            alert_query(&[V2]),
+            tickets_query(&[("scope", "guild:100")]),
         )
         .await
         .unwrap()
@@ -9961,12 +9982,22 @@ mod tests {
         std::fs::remove_file(path).unwrap();
     }
 
-    /// Sent by clients that may see, count and acknowledge ticket warnings.
+    /// Sent by clients that handle page markers and `page_reset`. Alone it
+    /// gives no access to ticket warnings.
     const V2: (&str, &str) = ("cursor_version", "2");
 
     fn alert_query(pairs: &[(&str, &str)]) -> Query<HashMap<String, String>> {
         let owned = pairs.iter().map(|(k, v)| (k.to_string(), v.to_string()));
         Query(owned.collect())
+    }
+
+    /// What a client that may get ticket warnings sends, followed by `extra`.
+    fn ticket_client<'a>(extra: &[(&'a str, &'a str)]) -> Vec<(&'a str, &'a str)> {
+        [&[V2, ("ticket_alerts", "1")][..], extra].concat()
+    }
+
+    fn tickets_query(extra: &[(&str, &str)]) -> Query<HashMap<String, String>> {
+        alert_query(&ticket_client(extra))
     }
 
     /// Answer `st`'s Discord checks locally and sign account "a" (Discord user
@@ -10158,19 +10189,19 @@ mod tests {
             assert_eq!(paths, expected);
         };
 
-        let first = inbox_page(&st, &[V2]).await;
+        let first = inbox_page(&st, &ticket_client(&[])).await;
         assert_checked_from("100");
         assert_eq!(first["verification_start"], 0);
         assert_eq!(alert_ids(&first), ["w3", "w2"]);
         let after = ("after", first["next_cursor"].as_str().unwrap());
 
         // Opening the inbox again meanwhile starts with the next server.
-        let newer = inbox_page(&st, &[V2]).await;
+        let newer = inbox_page(&st, &ticket_client(&[])).await;
         assert_checked_from("101");
         assert_eq!(newer["verification_start"], 1);
 
         // Page two keeps the order of page one, not that of the newer inbox.
-        let second = inbox_page(&st, &[V2, after]).await;
+        let second = inbox_page(&st, &ticket_client(&[after])).await;
         assert_checked_from("100");
         assert_eq!(second["verification_start"], 0);
         assert_eq!(second["page_reset"], false);
@@ -10180,7 +10211,7 @@ mod tests {
 
         // The cursor repeats the order only. Access lost since then counts.
         lost.store(true, std::sync::atomic::Ordering::SeqCst);
-        let denied = inbox_page(&st, &[V2, after]).await;
+        let denied = inbox_page(&st, &ticket_client(&[after])).await;
         assert_checked_from("100");
         assert_eq!(denied["verification_start"], 0);
         assert_eq!(denied["page_reset"], true);
@@ -10246,7 +10277,7 @@ mod tests {
             push_warning(&st, id, guild, time);
         }
 
-        let first = inbox_page(&st, &[V2]).await;
+        let first = inbox_page(&st, &ticket_client(&[])).await;
         let scopes = first["scopes"].as_array().unwrap();
         assert!(scopes.contains(&json!("guild:200")));
         assert_eq!(alert_ids(&first), ["w3", "w2"]);
@@ -10258,7 +10289,7 @@ mod tests {
 
         // The marker already covered the new role, so page two continues.
         let after = ("after", first["next_cursor"].as_str().unwrap());
-        let second = inbox_page(&st, &[V2, after]).await;
+        let second = inbox_page(&st, &ticket_client(&[after])).await;
         assert_eq!(second["page_reset"], false);
         assert_eq!(alert_ids(&second), ["w1"]);
         server.abort();
@@ -10267,49 +10298,169 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_v2_clients_see_count_and_acknowledge_ticket_warnings() {
+    async fn ticket_warnings_need_version_and_capability_together() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         let (mut st, path) = test_dashboard_state();
-        let lost = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let ok = |_: &str| StatusCode::OK;
-        let server = start_alert_discord(&mut st, &["100"], &lost, ok).await;
+        let lost = Arc::new(AtomicBool::new(false));
+        let reads = Arc::new(AtomicUsize::new(0));
+        let hits = reads.clone();
+        let record = move |_: &str| {
+            hits.fetch_add(1, Ordering::SeqCst);
+            StatusCode::OK
+        };
+        let server = start_alert_discord(&mut st, &["100"], &lost, record).await;
         push_warning(&st, "w3", "100", 3);
         push_notice(&st, "n2", "100", 2);
         push_notice(&st, "n1", "100", 1);
 
-        // Discord would grant the right, but these clients don't send version 2.
-        let old: [&[(&str, &str)]; 2] = [&[], &[("cursor_version", "1")]];
-        for version in old {
-            let selected = [version, &[("guild", "100")]].concat();
-            for query in [version, &selected] {
+        // Discord would grant the right, but these clients don't send both.
+        let old: [&[(&str, &str)]; 5] = [
+            &[],
+            &[V2],
+            &[V2, ("ticket_alerts", "0")],
+            &[("ticket_alerts", "1")],
+            &[("cursor_version", "1"), ("ticket_alerts", "1")],
+        ];
+        for client in old {
+            let selected = [client, &[("guild", "100")]].concat();
+            for query in [client, &selected] {
                 let page = inbox_page(&st, query).await;
                 assert_eq!(alert_ids(&page), ["n2", "n1"], "{query:?}");
                 assert_eq!(page["has_more"], false, "{query:?}");
             }
-            assert_eq!(unread_count(&st, version).await["unread"], 2);
+            let count = unread_count(&st, client).await;
+            assert_eq!(count["unread"], 2, "{client:?}");
 
-            // The warning answers like an ID that doesn't exist.
-            let missing = read_one(&st, "missing", version).await;
-            assert_eq!(missing.0, StatusCode::NOT_FOUND, "{version:?}");
-            assert_eq!(read_one(&st, "w3", version).await, missing, "{version:?}");
-            assert_eq!(read_one(&st, "n2", version).await.0, StatusCode::OK);
-            assert!(is_read(&st, "n2") && !is_read(&st, "n1"));
-            assert_eq!(read_all(&st, version).await["marked"], 1, "{version:?}");
-            assert!(is_read(&st, "n1") && !is_read(&st, "w3"), "{version:?}");
+            // Even with the right scope the warning answers like an ID that
+            // doesn't exist, and Discord isn't asked.
+            let before = reads.load(Ordering::SeqCst);
+            let scoped = [client, &[("scope", "guild:100")]].concat();
+            for query in [client, &scoped] {
+                let missing = read_one(&st, "missing", query).await;
+                assert_eq!(missing.0, StatusCode::NOT_FOUND, "{query:?}");
+                assert_eq!(read_one(&st, "w3", query).await, missing, "{query:?}");
+                let (status, _) = read_one(&st, "n2", query).await;
+                assert_eq!(status, StatusCode::OK, "{query:?}");
+                assert!(is_read(&st, "n2") && !is_read(&st, "n1"));
+                st.store.mark_alert_read("n2", false).unwrap();
+            }
+            assert_eq!(reads.load(Ordering::SeqCst), before, "{client:?}");
+
+            let bulk = read_all(&st, client).await;
+            assert_eq!(bulk["marked"], 2, "{client:?}");
+            assert!(!is_read(&st, "w3"), "{client:?}");
             for id in ["n1", "n2"] {
                 st.store.mark_alert_read(id, false).unwrap();
             }
         }
 
-        // The same session with version 2, single and bulk.
-        assert_eq!(alert_ids(&inbox_page(&st, &[V2]).await), ["w3", "n2"]);
-        assert_eq!(unread_count(&st, &[V2]).await["unread"], 3);
-        assert_eq!(read_one(&st, "w3", &[V2]).await.0, StatusCode::OK);
+        // The same session with both, single and bulk.
+        let inbox = inbox_page(&st, &ticket_client(&[])).await;
+        assert_eq!(alert_ids(&inbox), ["w3", "n2"]);
+        let count = unread_count(&st, &ticket_client(&[])).await;
+        assert_eq!(count["unread"], 3);
+        let scoped = ticket_client(&[("scope", "guild:100")]);
+        assert_eq!(read_one(&st, "w3", &scoped).await.0, StatusCode::OK);
         assert!(is_read(&st, "w3"));
         st.store.mark_alert_read("w3", false).unwrap();
-        assert_eq!(read_all(&st, &[V2]).await["marked"], 3);
+        let bulk = read_all(&st, &ticket_client(&[])).await;
+        assert_eq!(bulk["marked"], 3);
         assert!(is_read(&st, "w3"));
         server.abort();
         drop(st);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// Send one request as session "own" through the real routes.
+    async fn send_own(app: &Router, method: &str, uri: &str) -> (StatusCode, Value) {
+        use tower::ServiceExt;
+        let request = axum::http::Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::COOKIE, "session=own")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 65536).await;
+        (status, serde_json::from_slice(&body.unwrap()).unwrap())
+    }
+
+    /// The dashboard of ac2d80c9 stays open in browsers across the update. Its
+    /// GETs send only cursor_version=2, its POSTs nothing or only `start`.
+    #[tokio::test]
+    async fn open_ac2d80c9_dashboard_keeps_its_pages_and_ordinary_messages() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (mut st, path) = test_dashboard_state();
+        let lost = Arc::new(AtomicBool::new(false));
+        let ok = |_: &str| StatusCode::OK;
+        let server = start_alert_discord(&mut st, &["100", "101"], &lost, ok).await;
+        let notices = [("n6", "100", 6), ("n5", "101", 5), ("n3", "100", 3)];
+        for (id, guild, time) in notices {
+            push_notice(&st, id, guild, time);
+        }
+        push_warning(&st, "w7", "101", 7);
+        push_warning(&st, "w4", "100", 4);
+        let app = dashboard_router(st.clone(), None);
+
+        let list = "/api/alerts?cursor_version=2&limit=2";
+        let (status, first) = send_own(&app, "GET", list).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(alert_ids(&first), ["n6", "n5"]);
+        assert_eq!(first["has_more"], true);
+        let cursor = first["next_cursor"].as_str().unwrap();
+        assert!(cursor.starts_with("v2:"), "{cursor}");
+
+        // It sees no warning either way, so a lost Discord right is no reason
+        // to send it back to page one. Another server in the list still is.
+        lost.store(true, Ordering::SeqCst);
+        let next = format!("{list}&after={}", urlencode(cursor));
+        let (_, second) = send_own(&app, "GET", &next).await;
+        assert_eq!(second["page_reset"], false);
+        assert_eq!(alert_ids(&second), ["n3"]);
+        assert_eq!(second["has_more"], false);
+        lost.store(false, Ordering::SeqCst);
+        seed_ops_team(&st, "200");
+        join_ops(&st.store, TeamRole::Viewer);
+        let (_, moved) = send_own(&app, "GET", &next).await;
+        assert_eq!(moved["page_reset"], true);
+        assert_eq!(alert_ids(&moved), ["n6", "n5"]);
+
+        for query in ["", "?cursor_version=2"] {
+            let uri = format!("/api/alerts/unread-count{query}");
+            let (status, count) = send_own(&app, "GET", &uri).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(count["unread"], 3, "{uri}");
+        }
+
+        let missing = send_own(&app, "POST", "/api/alerts/missing/read").await;
+        assert_eq!(missing.0, StatusCode::NOT_FOUND);
+        let hidden = send_own(&app, "POST", "/api/alerts/w7/read").await;
+        assert_eq!(hidden, missing);
+        let (status, _) = send_own(&app, "POST", "/api/alerts/n6/read").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(is_read(&st, "n6"));
+
+        let start = format!("?start={}", first["verification_start"]);
+        for query in ["", start.as_str()] {
+            for (id, _, _) in notices {
+                st.store.mark_alert_read(id, false).unwrap();
+            }
+            let uri = format!("/api/alerts/read-all{query}");
+            let (status, bulk) = send_own(&app, "POST", &uri).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(bulk["ok"], true, "{uri}");
+            assert_eq!(bulk["marked"], 3, "{uri}");
+            assert!(!is_read(&st, "w7") && !is_read(&st, "w4"), "{uri}");
+        }
+
+        // The current dashboard encodes the scope in the same route.
+        let scope = urlencode("guild:101");
+        let uri = format!("/api/alerts/w7/read?cursor_version=2&ticket_alerts=1&scope={scope}");
+        assert_eq!(send_own(&app, "POST", &uri).await.0, StatusCode::OK);
+        assert!(is_read(&st, "w7"));
+        server.abort();
+        drop((app, st));
         std::fs::remove_file(path).unwrap();
     }
 
@@ -10328,10 +10479,10 @@ mod tests {
             let st = st.clone();
             async move {
                 [
-                    inbox_page(&st, &[V2]).await,
-                    inbox_page(&st, &[V2, ("guild", "100")]).await,
-                    unread_count(&st, &[V2]).await,
-                    read_all(&st, &[V2]).await,
+                    inbox_page(&st, &ticket_client(&[])).await,
+                    inbox_page(&st, &ticket_client(&[("guild", "100")])).await,
+                    unread_count(&st, &ticket_client(&[])).await,
+                    read_all(&st, &ticket_client(&[])).await,
                 ]
             }
         };
@@ -10380,32 +10531,33 @@ mod tests {
         let held = [batch(), batch(), batch()];
 
         // No further bulk check starts, and every bulk answer says so.
-        let inbox = inbox_page(&st, &[V2]).await;
+        let inbox = inbox_page(&st, &ticket_client(&[])).await;
         assert_eq!(inbox["alerts"], json!([]));
         assert_eq!(inbox["verification_pending"], true);
-        let count = unread_count(&st, &[V2]).await;
+        let count = unread_count(&st, &ticket_client(&[])).await;
         assert_eq!(count["unread"], 0);
         assert_eq!(count["verification_pending"], true);
-        let bulk = read_all(&st, &[V2]).await;
+        let bulk = read_all(&st, &ticket_client(&[])).await;
         assert_eq!(bulk["marked"], 0);
         assert_eq!(bulk["incomplete"], true);
         assert!(reads.lock().unwrap().is_empty());
 
         // The selected server and its acknowledgement each ask Discord anew.
-        let selected = inbox_page(&st, &[V2, ("guild", "100")]).await;
+        let selected = inbox_page(&st, &ticket_client(&[("guild", "100")])).await;
         assert_eq!(selected["verification_pending"], false);
         assert_eq!(alert_ids(&selected), ["w1"]);
         assert_eq!(selected["alerts"][0]["can_acknowledge"], true);
         let check = ["/guilds/100", "/guilds/100/members/73"];
         assert_eq!(std::mem::take(&mut *reads.lock().unwrap()), check);
-        assert_eq!(read_one(&st, "w1", &[V2]).await.0, StatusCode::OK);
+        let scoped = ticket_client(&[("scope", "guild:100")]);
+        assert_eq!(read_one(&st, "w1", &scoped).await.0, StatusCode::OK);
         assert_eq!(std::mem::take(&mut *reads.lock().unwrap()), check);
         assert!(is_read(&st, "w1"));
 
         // With the bulk checks finished the bulk action works again.
         drop(held);
         st.store.mark_alert_read("w1", false).unwrap();
-        let bulk = read_all(&st, &[V2]).await;
+        let bulk = read_all(&st, &ticket_client(&[])).await;
         assert_eq!(bulk["marked"], 1);
         assert_eq!(bulk["incomplete"], false);
         server.abort();
@@ -10445,17 +10597,18 @@ mod tests {
 
         // Without a team role only Discord could make the warning visible.
         // Until it does, the answer is the one for an unknown ID.
-        let missing = read_one(&st, "missing", &[V2]).await;
+        let scoped = ticket_client(&[("scope", "guild:101")]);
+        let missing = read_one(&st, "missing", &scoped).await;
         assert_eq!(missing.0, StatusCode::NOT_FOUND);
         for (code, lost_right) in [open, denied, (404, false)] {
             discord(code, lost_right);
             for id in ["missing", "w1", "foreign-warning", "foreign-notice"] {
-                let answer = read_one(&st, id, &[V2]).await;
+                let answer = read_one(&st, id, &scoped).await;
                 assert_eq!(answer, missing, "{id} {code}");
             }
-            // Ordinary messages don't depend on the check.
+            // Ordinary messages don't depend on the result.
             st.store.mark_alert_read("n1", false).unwrap();
-            assert_eq!(read_one(&st, "n1", &[V2]).await.0, StatusCode::OK);
+            assert_eq!(read_one(&st, "n1", &scoped).await.0, StatusCode::OK);
             assert!(is_read(&st, "n1"));
         }
 
@@ -10467,11 +10620,11 @@ mod tests {
             (denied, StatusCode::FORBIDDEN),
         ] {
             discord(case.0, case.1);
-            assert_eq!(read_one(&st, "w1", &[V2]).await.0, expected);
-            assert_eq!(read_one(&st, "missing", &[V2]).await, missing);
+            assert_eq!(read_one(&st, "w1", &scoped).await.0, expected);
+            assert_eq!(read_one(&st, "missing", &scoped).await, missing);
             // The role is withdrawn while Discord is being asked.
             leave.store(true, Ordering::SeqCst);
-            assert_eq!(read_one(&st, "w1", &[V2]).await, missing, "{expected}");
+            assert_eq!(read_one(&st, "w1", &scoped).await, missing, "{expected}");
             leave.store(false, Ordering::SeqCst);
             join_ops(&st.store, TeamRole::Viewer);
         }
@@ -10481,13 +10634,13 @@ mod tests {
         discord(200, false);
         for _ in 0..2 {
             let before = reads.load(Ordering::SeqCst);
-            assert_eq!(read_one(&st, "w1", &[V2]).await.0, StatusCode::OK);
+            assert_eq!(read_one(&st, "w1", &scoped).await.0, StatusCode::OK);
             assert_eq!(reads.load(Ordering::SeqCst), before + 2);
             assert!(is_read(&st, "w1"));
             st.store.mark_alert_read("w1", false).unwrap();
         }
         discord(200, true);
-        let refused = read_one(&st, "w1", &[V2]).await;
+        let refused = read_one(&st, "w1", &scoped).await;
         assert_eq!(refused.0, StatusCode::FORBIDDEN);
 
         // A moderator needs no Discord check, so none is open either.
@@ -10495,10 +10648,308 @@ mod tests {
             .set_member_role("ops", "a", TeamRole::Moderator)
             .unwrap();
         discord(503, false);
-        let count = unread_count(&st, &[V2]).await;
+        let before = reads.load(Ordering::SeqCst);
+        let count = unread_count(&st, &ticket_client(&[])).await;
         assert_eq!(count["unread"], 1);
         assert_eq!(count["verification_pending"], false);
-        assert_eq!(read_one(&st, "w1", &[V2]).await.0, StatusCode::OK);
+        assert_eq!(read_one(&st, "missing", &scoped).await, missing);
+        assert_eq!(read_one(&st, "w1", &scoped).await.0, StatusCode::OK);
+        assert_eq!(reads.load(Ordering::SeqCst), before);
+        server.abort();
+        drop(st);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// [`read_one`] plus the paths Discord was asked for since the last call.
+    async fn read_one_logged(
+        st: &AppState,
+        log: &Mutex<Vec<String>>,
+        id: &str,
+        query: &[(&str, &str)],
+    ) -> ((StatusCode, Value), Vec<String>) {
+        let answer = read_one(st, id, query).await;
+        (answer, std::mem::take(&mut *log.lock().unwrap()))
+    }
+
+    #[tokio::test]
+    async fn single_check_follows_the_sent_scope_and_never_the_alert() {
+        use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+        let (mut st, path) = test_dashboard_state();
+        seed_ops_team(&st, "200");
+        join_ops(&st.store, TeamRole::Viewer);
+        let status = Arc::new(AtomicU16::new(200));
+        let reads = Arc::new(Mutex::new(Vec::<String>::new()));
+        let (current, seen) = (status.clone(), reads.clone());
+        let respond = move |path: &str| {
+            seen.lock().unwrap().push(path.to_string());
+            StatusCode::from_u16(current.load(Ordering::SeqCst)).unwrap()
+        };
+        let lost = Arc::new(AtomicBool::new(true));
+        let server = start_alert_discord(&mut st, &["100", "101"], &lost, respond).await;
+        for guild in ["100", "101", "200", "300"] {
+            push_warning(&st, &format!("w{guild}"), guild, 1);
+            push_notice(&st, &format!("n{guild}"), guild, 1);
+        }
+
+        // Server 101 is sent. However its check ends, an unknown ID, a hidden
+        // warning, one of another server and foreign messages get the same
+        // answer after the same requests. An ordinary message costs them too.
+        let asked = ["/guilds/101", "/guilds/101/members/73"];
+        let scoped = ticket_client(&[("scope", "guild:101")]);
+        for (code, requests) in [(200, 2), (404, 1), (503, 1)] {
+            status.store(code, Ordering::SeqCst);
+            let missing = read_one_logged(&st, &reads, "missing", &scoped).await;
+            let (answer, log) = &missing;
+            assert_eq!(answer.0, StatusCode::NOT_FOUND, "{code}");
+            assert_eq!(log, &asked[..requests], "{code}");
+            for id in ["w101", "w100", "w300", "n300"] {
+                let hidden = read_one_logged(&st, &reads, id, &scoped).await;
+                assert_eq!(hidden, missing, "{id} {code}");
+            }
+            let (ordinary, log) = read_one_logged(&st, &reads, "n101", &scoped).await;
+            assert_eq!(ordinary.0, StatusCode::OK, "{code}");
+            assert_eq!(log, &asked[..requests], "{code}");
+        }
+
+        // From here on Discord would grant 101 and 100. Without an authorised
+        // server scope it isn't asked, and not even a moderator gets through.
+        status.store(200, Ordering::SeqCst);
+        lost.store(false, Ordering::SeqCst);
+        let role = TeamRole::Moderator;
+        st.store.set_member_role("ops", "a", role).unwrap();
+        let unfit: [&[(&str, &str)]; 6] = [
+            &[],
+            &[("scope", "")],
+            &[("scope", "101")],
+            &[("scope", "account:a")],
+            &[("scope", "guild:300")],
+            &[("guild", "101")],
+        ];
+        for extra in unfit {
+            let query = ticket_client(extra);
+            let missing = read_one_logged(&st, &reads, "missing", &query).await;
+            let (answer, log) = &missing;
+            assert_eq!(answer.0, StatusCode::NOT_FOUND, "{extra:?}");
+            assert!(log.is_empty(), "{extra:?} {log:?}");
+            for id in ["w101", "w300"] {
+                let hidden = read_one_logged(&st, &reads, id, &query).await;
+                assert_eq!(hidden, missing, "{id} {extra:?}");
+            }
+            let (refused, log) = read_one_logged(&st, &reads, "w200", &query).await;
+            assert_ne!(refused.0, StatusCode::OK, "{extra:?}");
+            assert!(log.is_empty(), "{extra:?} {log:?}");
+        }
+
+        // An authorised scope of another server checks only that server.
+        let other = ticket_client(&[("scope", "guild:100")]);
+        let missing = read_one_logged(&st, &reads, "missing", &other).await;
+        assert_eq!(missing.1, ["/guilds/100", "/guilds/100/members/73"]);
+        for id in ["w101", "w300"] {
+            let hidden = read_one_logged(&st, &reads, id, &other).await;
+            assert_eq!(hidden, missing, "{id}");
+        }
+        for id in ["w100", "w101", "w200", "w300"] {
+            assert!(!is_read(&st, id), "{id}");
+        }
+
+        // The exact scope releases the warning.
+        let (released, log) = read_one_logged(&st, &reads, "w101", &scoped).await;
+        assert_eq!(released.0, StatusCode::OK);
+        assert_eq!(log, asked);
+        assert!(is_read(&st, "w101"));
+
+        // Server 200 comes from the team alone, so Discord is never asked
+        // about it. The team role decides what the exact scope allows.
+        let team = ticket_client(&[("scope", "guild:200")]);
+        for (role, expected) in [
+            (TeamRole::Viewer, StatusCode::FORBIDDEN),
+            (TeamRole::Moderator, StatusCode::OK),
+        ] {
+            st.store.set_member_role("ops", "a", role).unwrap();
+            let (answer, log) = read_one_logged(&st, &reads, "w200", &team).await;
+            assert_eq!(answer.0, expected);
+            assert!(log.is_empty(), "{expected} {log:?}");
+        }
+
+        // The dashboard sends the scope of every alert, also of personal ones.
+        let mut personal = st.store.get_alert("n101").unwrap();
+        personal.id = "personal".into();
+        personal.scope = "account:a".into();
+        personal.read = false;
+        st.store.push_alert(&personal).unwrap();
+        let account = ticket_client(&[("scope", "account:a")]);
+        let (answer, log) = read_one_logged(&st, &reads, "personal", &account).await;
+        assert_eq!(answer.0, StatusCode::OK);
+        assert!(log.is_empty(), "{log:?}");
+        assert!(is_read(&st, "personal"));
+        server.abort();
+        drop(st);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn moderator_role_lost_during_another_check_leaves_that_server_open() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (mut st, path) = test_dashboard_state();
+        seed_ops_team(&st, "100");
+        // A moderator of 100 needs no check there, so only 101 is asked about.
+        // If `ends` is set, the role on 100 ends during that check. With
+        // `viewer` account "a" stays in the team as a viewer.
+        let ends = Arc::new(AtomicBool::new(false));
+        let viewer = Arc::new(AtomicBool::new(false));
+        let (ending, demoted) = (ends.clone(), viewer.clone());
+        let store = st.store.clone();
+        let change = move |path: &str| {
+            if path == "/guilds/101" && ending.swap(false, Ordering::SeqCst) {
+                if demoted.load(Ordering::SeqCst) {
+                    let role = TeamRole::Viewer;
+                    store.set_member_role("ops", "a", role).unwrap();
+                } else {
+                    store.remove_member("ops", "a").unwrap();
+                }
+            }
+            StatusCode::OK
+        };
+        let lost = Arc::new(AtomicBool::new(false));
+        let server = start_alert_discord(&mut st, &["100", "101"], &lost, change).await;
+        push_warning(&st, "w100", "100", 2);
+        push_warning(&st, "w101", "101", 1);
+        let start_as_moderator = |role_ends: bool| {
+            let _ = st.store.remove_member("ops", "a");
+            join_ops(&st.store, TeamRole::Moderator);
+            ends.store(role_ends, Ordering::SeqCst);
+        };
+        let client = ticket_client(&[]);
+
+        for denied in [false, true] {
+            // The check of 101 is finished, whether Discord grants or denies.
+            lost.store(denied, Ordering::SeqCst);
+            start_as_moderator(false);
+            let inbox = inbox_page(&st, &client).await;
+            assert_eq!(inbox["verification_pending"], false, "{denied}");
+            assert_eq!(inbox["alerts"][0]["id"], "w100");
+            assert_eq!(inbox["alerts"][0]["can_acknowledge"], true);
+            let count = unread_count(&st, &client).await;
+            assert_eq!(count["verification_pending"], false, "{denied}");
+
+            for stays in [false, true] {
+                viewer.store(stays, Ordering::SeqCst);
+                let mut rows = vec![];
+                if stays {
+                    rows.push("w100");
+                }
+                if !denied {
+                    rows.push("w101");
+                }
+
+                // Now 100 needs a check as well, and it hasn't had one.
+                start_as_moderator(true);
+                let inbox = inbox_page(&st, &client).await;
+                assert_eq!(inbox["verification_pending"], true, "{rows:?}");
+                assert_eq!(alert_ids(&inbox), rows);
+                if stays {
+                    assert_eq!(inbox["alerts"][0]["can_acknowledge"], false);
+                    assert_eq!(inbox["alerts"][0]["can_retry_check"], true);
+                }
+
+                start_as_moderator(true);
+                let count = unread_count(&st, &client).await;
+                assert_eq!(count["verification_pending"], true, "{rows:?}");
+                assert_eq!(count["unread"], rows.len(), "{rows:?}");
+
+                start_as_moderator(true);
+                let bulk = read_all(&st, &client).await;
+                assert_eq!(bulk["incomplete"], true, "{rows:?}");
+                assert_eq!(bulk["marked"], u8::from(!denied), "{rows:?}");
+                assert!(!is_read(&st, "w100"), "{rows:?}");
+                st.store.mark_alert_read("w101", false).unwrap();
+
+                // The open check of 100 is none of the selected server 101.
+                start_as_moderator(true);
+                let only_101 = ticket_client(&[("guild", "101")]);
+                let selected = inbox_page(&st, &only_101).await;
+                assert_eq!(selected["verification_pending"], false, "{rows:?}");
+
+                // The next inbox checks both servers and finishes.
+                let next = inbox_page(&st, &client).await;
+                assert_eq!(next["verification_pending"], false, "{rows:?}");
+                assert_eq!(next["alerts"][0]["id"], "w100");
+                assert_eq!(next["alerts"][0]["can_acknowledge"], true);
+            }
+        }
+        server.abort();
+        drop(st);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn session_replaced_during_the_check_decides_with_its_new_servers() {
+        let (mut st, path) = test_dashboard_state();
+        let next = Arc::new(Mutex::new(None::<Session>));
+        let (live, pending) = (st.clone(), next.clone());
+        let replace = move |_: &str| {
+            let session = pending.lock().unwrap().take();
+            if let Some(session) = session {
+                put_session(&live, "own", session);
+            }
+            StatusCode::OK
+        };
+        let lost = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let server = start_alert_discord(&mut st, &["100"], &lost, replace).await;
+        push_warning(&st, "w100", "100", 2);
+        push_warning(&st, "w102", "102", 1);
+        let before = require_session(&st, &own_headers()).unwrap();
+        let (mut grown, mut left) = (before.clone(), before.clone());
+        grown.guilds.push(GuildInfo {
+            id: "102".into(),
+            name: "test".into(),
+            icon: None,
+        });
+        left.guilds.clear();
+        // Every request starts with server 100 only.
+        let replace_with = |session: &Session| {
+            put_session(&st, "own", before.clone());
+            *next.lock().unwrap() = Some(session.clone());
+        };
+        let client = ticket_client(&[]);
+
+        // Server 102 is new and unchecked: open, but without any right.
+        replace_with(&grown);
+        let inbox = inbox_page(&st, &client).await;
+        let scopes = inbox["scopes"].as_array().unwrap();
+        assert!(scopes.contains(&json!("guild:102")));
+        assert_eq!(inbox["verification_pending"], true);
+        assert_eq!(alert_ids(&inbox), ["w100"]);
+        replace_with(&grown);
+        let count = unread_count(&st, &client).await;
+        assert_eq!(count["verification_pending"], true);
+        assert_eq!(count["unread"], 1);
+        replace_with(&grown);
+        let bulk = read_all(&st, &client).await;
+        assert_eq!(bulk["incomplete"], true);
+        assert_eq!(bulk["marked"], 1);
+        assert!(is_read(&st, "w100") && !is_read(&st, "w102"));
+        st.store.mark_alert_read("w100", false).unwrap();
+        replace_with(&grown);
+        let selected = inbox_page(&st, &ticket_client(&[("guild", "100")])).await;
+        assert_eq!(selected["verification_pending"], false);
+        assert_eq!(alert_ids(&selected), ["w100"]);
+        // The next inbox checks 102 too.
+        let next_inbox = inbox_page(&st, &client).await;
+        assert_eq!(next_inbox["verification_pending"], false);
+        assert_eq!(alert_ids(&next_inbox), ["w100", "w102"]);
+
+        // Server 100 is gone. Discord's answer alone doesn't bring it back.
+        let scoped = ticket_client(&[("scope", "guild:100")]);
+        let missing = read_one(&st, "missing", &scoped).await;
+        assert_eq!(missing.0, StatusCode::NOT_FOUND);
+        replace_with(&left);
+        assert_eq!(read_one(&st, "w100", &scoped).await, missing);
+        assert!(!is_read(&st, "w100"));
+        replace_with(&left);
+        let inbox = inbox_page(&st, &client).await;
+        assert_eq!(inbox["alerts"], json!([]));
+        assert_eq!(inbox["verification_pending"], false);
         server.abort();
         drop(st);
         std::fs::remove_file(path).unwrap();
@@ -10602,7 +11053,7 @@ mod tests {
         let mut empty_headers = HeaderMap::new();
         empty_headers.insert(header::COOKIE, "session=empty-alerts".parse().unwrap());
         http_status.store(503, Ordering::SeqCst);
-        let selected = || alert_query(&[V2, ("guild", "999123")]);
+        let selected = || tickets_query(&[("guild", "999123")]);
         let empty = list_alerts(State(st.clone()), empty_headers.clone(), selected())
             .await
             .unwrap()
@@ -10612,7 +11063,7 @@ mod tests {
         let ineligible = list_alerts(
             State(st.clone()),
             empty_headers.clone(),
-            alert_query(&[V2, ("guild", "123456")]),
+            tickets_query(&[("guild", "123456")]),
         )
         .await
         .unwrap()
@@ -10631,7 +11082,7 @@ mod tests {
             async move {
                 let start = attempts.load(Ordering::SeqCst);
                 let mut hits = vec![];
-                let result = list_alerts(State(state.clone()), headers.clone(), alert_query(&[V2]))
+                let result = list_alerts(State(state.clone()), headers.clone(), tickets_query(&[]))
                     .await
                     .unwrap()
                     .0;
@@ -10643,14 +11094,14 @@ mod tests {
                 assert_eq!(result["verification_pending"], true);
                 hits.push(attempts.load(Ordering::SeqCst) - start);
                 let count =
-                    alerts_unread_count(State(state.clone()), headers.clone(), alert_query(&[V2]))
+                    alerts_unread_count(State(state.clone()), headers.clone(), tickets_query(&[]))
                         .await
                         .unwrap()
                         .0;
                 assert_eq!(count["unread"], 0);
                 assert_eq!(count["verification_pending"], true);
                 hits.push(attempts.load(Ordering::SeqCst) - start);
-                let bulk = alerts_read_all(State(state), headers, alert_query(&[V2]))
+                let bulk = alerts_read_all(State(state), headers, tickets_query(&[]))
                     .await
                     .unwrap()
                     .0;
@@ -10741,7 +11192,7 @@ mod tests {
         put_session(&st, "delayed", delayed);
         let mut slow_headers = HeaderMap::new();
         slow_headers.insert(header::COOKIE, "session=delayed".parse().unwrap());
-        let inbox = list_alerts(State(st.clone()), slow_headers.clone(), alert_query(&[V2]))
+        let inbox = list_alerts(State(st.clone()), slow_headers.clone(), tickets_query(&[]))
             .await
             .unwrap()
             .0;
@@ -10765,12 +11216,7 @@ mod tests {
             list_alerts(
                 State(st.clone()),
                 slow_headers.clone(),
-                Query(HashMap::from([
-                    ("guild".into(), "999123".into()),
-                    ("after".into(), cursor.to_owned()),
-                    ("limit".into(), "100".into()),
-                    ("cursor_version".into(), "2".into()),
-                ])),
+                tickets_query(&[("guild", "999123"), ("after", cursor), ("limit", "100")]),
             )
         };
         let latest = page("").await.unwrap().0;
@@ -10807,7 +11253,7 @@ mod tests {
                 .mark_alert_read(&format!("slow-{id}"), true)
                 .unwrap();
         }
-        let priority = list_alerts(State(st.clone()), slow_headers.clone(), alert_query(&[V2]))
+        let priority = list_alerts(State(st.clone()), slow_headers.clone(), tickets_query(&[]))
             .await
             .unwrap()
             .0;
@@ -10821,7 +11267,7 @@ mod tests {
         let outcome = alerts_read_all(
             State(st.clone()),
             slow_headers.clone(),
-            alert_query(&[V2, ("start", start.as_str())]),
+            tickets_query(&[("start", start.as_str())]),
         )
         .await
         .unwrap()
@@ -10835,7 +11281,7 @@ mod tests {
             State(st.clone()),
             slow_headers.clone(),
             Path("shared".into()),
-            alert_query(&[V2]),
+            tickets_query(&[("scope", "guild:999123")]),
         )
         .await
         .unwrap()
@@ -10871,7 +11317,7 @@ mod tests {
         let uncounted = alerts_unread_count(
             State(limited.clone()),
             headers_for_test.clone(),
-            alert_query(&[V2]),
+            tickets_query(&[]),
         )
         .await
         .unwrap()
@@ -10884,7 +11330,7 @@ mod tests {
                 State(limited.clone()),
                 headers_for_test.clone(),
                 Path("shared".into()),
-                alert_query(&[V2])
+                tickets_query(&[("scope", "guild:999123")])
             )
             .await
             .unwrap_err()
@@ -10894,7 +11340,7 @@ mod tests {
         let incomplete = alerts_read_all(
             State(limited.clone()),
             headers_for_test.clone(),
-            alert_query(&[V2]),
+            tickets_query(&[]),
         )
         .await
         .unwrap()
@@ -10944,7 +11390,7 @@ mod tests {
             list_alerts(
                 State(st.clone()),
                 headers_for_test.clone(),
-                alert_query(&[V2, ("limit", "200")]),
+                tickets_query(&[("limit", "200")]),
             )
         };
         // Removing the team role leaves only live Discord rights. A stale
@@ -10953,17 +11399,14 @@ mod tests {
             alerts_unread_count(
                 State(st.clone()),
                 headers_for_test.clone(),
-                alert_query(&[V2]),
+                tickets_query(&[]),
             )
         };
         assert_eq!(count().await.unwrap().0["unread"], 1);
         let first = list_alerts(
             State(st.clone()),
             headers_for_test.clone(),
-            Query(HashMap::from([
-                ("limit".into(), "1".into()),
-                ("cursor_version".into(), "2".into()),
-            ])),
+            tickets_query(&[("limit", "1")]),
         )
         .await
         .unwrap()
@@ -10981,11 +11424,7 @@ mod tests {
             let second = list_alerts(
                 State(st.clone()),
                 headers_for_test.clone(),
-                Query(HashMap::from([
-                    ("after".into(), cursor.to_owned()),
-                    ("limit".into(), "1".into()),
-                    ("cursor_version".into(), "2".into()),
-                ])),
+                tickets_query(&[("after", cursor), ("limit", "1")]),
             )
             .await
             .unwrap()
@@ -10998,11 +11437,7 @@ mod tests {
             let restored_all = list_alerts(
                 State(st.clone()),
                 headers_for_test.clone(),
-                Query(HashMap::from([
-                    ("limit".into(), "1".into()),
-                    ("after".into(), boundary.to_owned()),
-                    ("cursor_version".into(), "2".into()),
-                ])),
+                tickets_query(&[("after", boundary), ("limit", "1")]),
             )
             .await
             .unwrap()
@@ -11045,12 +11480,13 @@ mod tests {
         put_session(&st, "alert-check", s.clone());
         let mut headers = HeaderMap::new();
         headers.insert(header::COOKIE, "session=alert-check".parse().unwrap());
-        let list = || list_alerts(State(st.clone()), headers.clone(), alert_query(&[V2]));
+        let list = || list_alerts(State(st.clone()), headers.clone(), tickets_query(&[]));
         let one = || {
             let id = Path("shared".into());
-            alert_mark_read(State(st.clone()), headers.clone(), id, alert_query(&[V2]))
+            let query = tickets_query(&[("scope", "guild:999123")]);
+            alert_mark_read(State(st.clone()), headers.clone(), id, query)
         };
-        let all = || alerts_read_all(State(st.clone()), headers.clone(), alert_query(&[V2]));
+        let all = || alerts_read_all(State(st.clone()), headers.clone(), tickets_query(&[]));
         assert_eq!(
             list().await.unwrap().0["alerts"][0]["can_acknowledge"],
             true
@@ -11100,7 +11536,7 @@ mod tests {
         let head = list_alerts(
             State(st.clone()),
             headers.clone(),
-            alert_query(&[V2, ("limit", "1")]),
+            tickets_query(&[("limit", "1")]),
         )
         .await
         .unwrap()
