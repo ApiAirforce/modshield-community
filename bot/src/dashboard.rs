@@ -2914,28 +2914,25 @@ async fn list_alerts(
         .clamp(1, 200);
     // Sort by created_unix descending, then ID ascending. A boundary is
     // valid even if the previous page's last row is no longer visible.
-    // A scoped boundary describes the visibility at the time of paging,
-    // never a grant. Re-evaluate current access before using the boundary.
+    // A v2 cursor carries scheduling hints, never authorization. Older
+    // timestamp:id clients keep their original boundary and live checks.
     let mut previous_visibility = None;
-    let mut after = q
-        .get("after")
-        .filter(|v| !v.is_empty())
-        .map(|cursor| {
-            let boundary = if let Some(value) = cursor.strip_prefix("visible:") {
-                previous_visibility = Some(true);
-                value
-            } else if let Some(value) = cursor.strip_prefix("limited:") {
-                previous_visibility = Some(false);
-                value
-            } else {
-                cursor.as_str()
-            };
+    let mut start = q.get("start").and_then(|v| v.parse::<usize>().ok());
+    let mut after = None;
+    if let Some(raw) = q.get("after").filter(|v| !v.is_empty()) {
+        let invalid = || deny(StatusCode::BAD_REQUEST, "invalid alert cursor");
+        let boundary = if let Some(rest) = raw.strip_prefix("v2:") {
+            let (offset, rest) = rest.split_once(':').ok_or_else(invalid)?;
+            let (visibility, boundary) = rest.split_once(':').ok_or_else(invalid)?;
+            start = Some(offset.parse().map_err(|_| invalid())?);
+            previous_visibility = Some(visibility);
             boundary
-                .split_once(':')
-                .and_then(|(time, id)| Some((time.parse::<i64>().ok()?, id)))
-                .ok_or_else(|| deny(StatusCode::BAD_REQUEST, "invalid alert cursor"))
-        })
-        .transpose()?;
+        } else {
+            raw.as_str()
+        };
+        let (time, id) = boundary.split_once(':').ok_or_else(invalid)?;
+        after = Some((time.parse::<i64>().map_err(|_| invalid())?, id));
+    }
     // A selected server gets a separate verification budget, even if it is
     // beyond the deadline of the multi-server lookup. Only existing scopes
     // are eligible, and a filter never grants access.
@@ -2949,19 +2946,32 @@ async fn list_alerts(
     } else {
         AlertQuery::Inbox
     };
-    let verified = verify_alert_servers(&st, &s, candidates.clone(), query).await;
+    let verified = verify_alert_servers(&st, &s, candidates.clone(), query, start).await;
     let current = require_session(&st, &headers)?;
     if current.account_id != s.account_id {
         return Err(deny(StatusCode::FORBIDDEN, "session changed"));
     }
     let scopes = alert_scopes_for_session(&st, &current);
-    let visibility = requested.as_ref().map(|selected| {
-        scopes.contains(selected)
-            && selected
-                .strip_prefix("guild:")
-                .is_some_and(|guild| can_view_ticket_alerts(&st, &current, guild, &verified))
-    });
-    let page_reset = after.is_some() && previous_visibility != visibility;
+    // Fingerprint the visible scopes, independent of stored alert rows.
+    // Always calculate permission from this request, including on retries.
+    let mut visible = std::collections::BTreeSet::new();
+    for scope in &scopes {
+        if requested.as_ref().is_some_and(|selected| selected != scope) {
+            continue;
+        }
+        let ticket_read = scope
+            .strip_prefix("guild:")
+            .is_some_and(|guild| can_view_ticket_alerts(&st, &current, guild, &verified));
+        visible.insert((scope.as_str(), ticket_read));
+    }
+    let mut digest = Sha256::new();
+    for (scope, ticket_read) in visible {
+        digest.update((scope.len() as u64).to_be_bytes());
+        digest.update(scope.as_bytes());
+        digest.update([ticket_read as u8]);
+    }
+    let visibility = format!("{:x}", digest.finalize());
+    let page_reset = previous_visibility.is_some_and(|prior| prior != visibility);
     if page_reset {
         after = None;
     }
@@ -2996,12 +3006,10 @@ async fn list_alerts(
     let has_more = page.len() > limit;
     page.truncate(limit);
     let next_cursor = page.last().filter(|_| has_more).map(|a| {
-        let prefix = match visibility {
-            Some(true) => "visible:",
-            Some(false) => "limited:",
-            None => "",
-        };
-        format!("{prefix}{}:{}", a.created_unix, a.id)
+        format!(
+            "v2:{}:{visibility}:{}:{}",
+            verified.start, a.created_unix, a.id
+        )
     });
     let alerts: Vec<_> = page
         .into_iter()
@@ -3021,14 +3029,14 @@ async fn list_alerts(
         })
         .collect();
     Ok(Json(
-        json!({ "alerts": alerts, "scopes": scopes, "can_mark_all": can_mark_all, "has_more": has_more, "next_cursor": next_cursor, "page_reset": page_reset, "verification_pending": verification_pending }),
+        json!({ "alerts": alerts, "scopes": scopes, "can_mark_all": can_mark_all, "has_more": has_more, "next_cursor": next_cursor, "page_reset": page_reset, "verification_start": verified.start, "verification_pending": verification_pending }),
     ))
 }
 
 async fn alerts_unread_count(State(st): State<AppState>, headers: HeaderMap) -> ApiResult {
     let s = require_session(&st, &headers)?;
     let scopes = alert_scopes_for_session(&st, &s);
-    let verified = verify_alert_servers(&st, &s, scopes.clone(), AlertQuery::Count).await;
+    let verified = verify_alert_servers(&st, &s, scopes.clone(), AlertQuery::Count, None).await;
     let current = require_session(&st, &headers)?;
     if current.account_id != s.account_id {
         return Err(deny(StatusCode::FORBIDDEN, "session changed"));
@@ -3137,6 +3145,7 @@ fn team_can_ack(st: &AppState, session: &Session, guild: &str) -> bool {
 struct AlertBudget {
     active: tokio::sync::Semaphore,
     batches: tokio::sync::Semaphore,
+    actors: std::sync::Mutex<HashMap<String, usize>>,
     offsets: std::sync::Mutex<HashMap<(String, String, AlertQuery), usize>>,
     identity_starts: std::sync::Mutex<HashMap<(String, String, String), Arc<usize>>>,
     recent: std::sync::Mutex<std::collections::VecDeque<(std::time::Instant, String)>>,
@@ -3155,6 +3164,7 @@ impl AlertBudget {
         Self {
             active: tokio::sync::Semaphore::new(4),
             batches: tokio::sync::Semaphore::new(8),
+            actors: Default::default(),
             offsets: Default::default(),
             identity_starts: Default::default(),
             recent: Default::default(),
@@ -3191,24 +3201,56 @@ enum AlertQuery {
     Acknowledge,
 }
 
-impl AlertBudget {
-    // Change the starting point on each new multi-server pass. Keep unread
-    // servers ahead of history. Even a perpetually slow first page cannot
-    // prevent later servers from getting a turn when the deadline expires.
-    fn rotate(&self, actor: &str, effective: &str, op: AlertQuery, ids: &mut [String]) {
-        if ids.len() < 2 {
-            return;
+// All exits, including cancellation while waiting for an HTTP slot,
+// release the per-actor count as well as the shared permit.
+struct AlertBatch<'a> {
+    budget: &'a AlertBudget,
+    actor: &'a str,
+    _slot: tokio::sync::SemaphorePermit<'a>,
+}
+
+impl Drop for AlertBatch<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut actors) = self.budget.actors.lock() {
+            if let Some(count) = actors.get_mut(self.actor) {
+                *count -= 1;
+                if *count == 0 {
+                    actors.remove(self.actor);
+                }
+            }
         }
+    }
+}
+
+impl AlertBudget {
+    fn admit<'a>(&'a self, actor: &'a str) -> Option<AlertBatch<'a>> {
+        let mut actors = self.actors.lock().ok()?;
+        if actors.get(actor).copied().unwrap_or_default() >= 3 {
+            return None;
+        }
+        let slot = self.batches.try_acquire().ok()?;
+        *actors.entry(actor.to_owned()).or_default() += 1;
+        Some(AlertBatch {
+            budget: self,
+            actor,
+            _slot: slot,
+        })
+    }
+
+    // Rotate fresh inboxes for fairness. Paging and the bulk action
+    // repeat the inbox order but never reuse its authorization.
+    fn next_start(&self, actor: &str, effective: &str, op: AlertQuery) -> usize {
         let Ok(mut offsets) = self.offsets.lock() else {
-            return;
+            return 0;
         };
         let key = (actor.to_owned(), effective.to_owned(), op);
         if offsets.len() >= 1024 && !offsets.contains_key(&key) {
             offsets.clear();
         }
         let offset = offsets.entry(key).or_default();
-        ids.rotate_left(*offset % ids.len());
+        let start = *offset;
         *offset = offset.wrapping_add(1);
+        start
     }
 }
 
@@ -3235,6 +3277,7 @@ impl AlertReads<'_> {
 
 #[derive(Default)]
 struct AlertAuthority {
+    start: usize,
     granted: HashMap<String, String>,
     // Only candidates whose check timed out or never completed. This is
     // display state for a scoped retry, never authorization for a write.
@@ -3254,6 +3297,7 @@ async fn live_alert_managers(
         session,
         scopes.into_iter().collect(),
         AlertQuery::Acknowledge,
+        None,
     )
     .await
 }
@@ -3263,6 +3307,7 @@ async fn verify_alert_servers(
     session: &Session,
     scopes: Vec<String>,
     query: AlertQuery,
+    start: Option<usize>,
 ) -> AlertAuthority {
     use futures_util::{stream, StreamExt};
     let mut verified = AlertAuthority::default();
@@ -3301,32 +3346,30 @@ async fn verify_alert_servers(
     // Rotate only eligible servers. No alert row influences the schedule.
     candidates.sort_unstable();
     candidates.dedup();
-    st.alert_budget.rotate(
-        session
-            .impersonator_id
-            .as_deref()
-            .unwrap_or(&session.account_id),
-        &session.account_id,
-        query,
-        &mut candidates,
-    );
+    if candidates.is_empty() {
+        return verified;
+    }
+    let actor = session
+        .impersonator_id
+        .as_deref()
+        .unwrap_or(&session.account_id);
+    if candidates.len() > 1 {
+        verified.start = start.unwrap_or_else(|| {
+            st.alert_budget
+                .next_start(actor, &session.account_id, query)
+        }) % candidates.len();
+        candidates.rotate_left(verified.start);
+    }
     verified.pending.extend(candidates.iter().cloned());
     let budget = if query == AlertQuery::Scoped {
         &st.scoped_budget
     } else {
         &st.alert_budget
     };
-    let Ok(_batch) = budget.batches.try_acquire() else {
+    let Some(_batch) = budget.admit(actor) else {
         return verified;
     };
-    let reads = &AlertReads {
-        st,
-        budget,
-        actor: session
-            .impersonator_id
-            .as_deref()
-            .unwrap_or(&session.account_id),
-    };
+    let reads = &AlertReads { st, budget, actor };
     // A six-server batch needs twelve calls. With the actor's current
     // window spent, the last window opens at t+3s. Allow one extra
     // second for multi-server contention within the same 5s total cap.
@@ -3515,10 +3558,15 @@ async fn alert_mark_read(
     Ok(Json(json!({ "ok": true })))
 }
 
-async fn alerts_read_all(State(st): State<AppState>, headers: HeaderMap) -> ApiResult {
+async fn alerts_read_all(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> ApiResult {
     let s = require_session(&st, &headers)?;
     let scopes = alert_scopes_for_session(&st, &s);
-    let verified = live_alert_managers(&st, &s, scopes.into_iter().collect()).await;
+    let start = q.get("start").and_then(|v| v.parse::<usize>().ok());
+    let verified = verify_alert_servers(&st, &s, scopes, AlertQuery::Acknowledge, start).await;
     let current = require_session(&st, &headers)?;
     if current.account_id != s.account_id {
         return Err(deny(StatusCode::FORBIDDEN, "session changed"));
@@ -3528,7 +3576,12 @@ async fn alerts_read_all(State(st): State<AppState>, headers: HeaderMap) -> ApiR
         .store
         .mark_scopes_read(&scopes, |a| can_ack_alert(&st, &current, a, &verified))
         .map_err(|e| deny(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
-    Ok(Json(json!({ "ok": true, "marked": n })))
+    // This says only whether eligible servers could be verified, even
+    // when no warning exists. Return the number actually acknowledged.
+    let incomplete = !verified.pending.is_empty();
+    Ok(Json(
+        json!({ "ok": !incomplete, "marked": n, "incomplete": incomplete }),
+    ))
 }
 
 /// Apply a JSON object of section → config values onto `guild`. Shared by import + clone.
@@ -9625,6 +9678,7 @@ mod tests {
             &delegated,
             vec!["guild:104".into()],
             AlertQuery::Scoped,
+            None,
         )
         .await;
         assert_eq!(verified.granted.get("104").map(String::as_str), Some("73"));
@@ -9686,8 +9740,13 @@ mod tests {
         assert_eq!(empty["verification_pending"], false);
         assert_eq!(empty["alerts"], json!([]));
         allowed.store(true, Ordering::SeqCst);
-        let ack = alerts_read_all(State(st.clone()), headers).await.unwrap().0;
+        let ack = alerts_read_all(State(st.clone()), headers, Query(HashMap::new()))
+            .await
+            .unwrap()
+            .0;
         assert_eq!(ack["marked"], 5);
+        assert_eq!(ack["incomplete"], false);
+        assert_eq!(ack["ok"], true);
         // A fresh two-server inbox consumes the full aggregate actor budget.
         // Marking one row immediately must perform a fresh lookup next window.
         let mut two = session.clone();
@@ -9711,6 +9770,7 @@ mod tests {
         assert_eq!(inbox["alerts"].as_array().unwrap().len(), 2);
         assert_eq!(inbox["alerts"][0]["can_acknowledge"], true);
         assert!(two_st.alert_budget.reserve("a").is_none());
+        assert_eq!(inbox["verification_start"], 0);
         let before_member = member_hits.load(Ordering::SeqCst);
         let ok = alert_mark_read(
             State(two_st.clone()),
@@ -9823,6 +9883,22 @@ mod tests {
         server.abort();
         drop(st);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn one_actor_cannot_occupy_all_alert_batches() {
+        let bulk = AlertBudget::default();
+        let selected = AlertBudget::default();
+        let mut held: Vec<_> = (0..3).map(|_| bulk.admit("actor").unwrap()).collect();
+        assert!(bulk.admit("actor").is_none());
+        assert_eq!(bulk.batches.available_permits(), 5);
+        let other = bulk.admit("other").unwrap();
+        let scoped = selected.admit("actor").unwrap();
+        drop(held.pop());
+        assert!(bulk.admit("actor").is_some());
+        drop((held, other, scoped));
+        assert!(bulk.actors.lock().unwrap().is_empty());
+        assert_eq!(bulk.batches.available_permits(), 8);
     }
 
     #[test]
@@ -9959,7 +10035,10 @@ mod tests {
                 );
                 hits.push(attempts.load(Ordering::SeqCst) - start);
                 assert_eq!(
-                    alerts_read_all(State(state), headers).await.unwrap().0["marked"],
+                    alerts_read_all(State(state), headers, Query(HashMap::new()))
+                        .await
+                        .unwrap()
+                        .0["marked"],
                     0
                 );
                 hits.push(attempts.load(Ordering::SeqCst) - start);
@@ -10090,6 +10169,11 @@ mod tests {
             .0;
         assert_eq!(older["has_more"], false);
         assert_eq!(older["alerts"][1]["id"], "shared");
+        // An open pre-deploy client sends only timestamp:id.
+        let legacy = page("11:new-1").await.unwrap().0;
+        assert_eq!(legacy["page_reset"], false);
+        assert_eq!(legacy["alerts"][0]["id"], "new-0");
+        assert_eq!(legacy["alerts"][1]["id"], "shared");
         assert_eq!(older["alerts"][1]["can_acknowledge"], true);
         assert_eq!(older["can_mark_all"], false);
         // The second rotation reaches the healthy server, independently
@@ -10108,6 +10192,24 @@ mod tests {
         .unwrap()
         .0;
         assert_eq!(priority["can_mark_all"], true);
+        assert_eq!(priority["verification_start"], 1);
+        // An independent acknowledgement rotation starting at zero would
+        // miss the last (healthy) server behind two stalled batches.
+        let outcome = alerts_read_all(
+            State(st.clone()),
+            slow_headers.clone(),
+            Query(HashMap::from([(
+                "start".into(),
+                priority["verification_start"].to_string(),
+            )])),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(outcome["marked"], 1);
+        assert_eq!(outcome["incomplete"], true);
+        assert!(st.store.get_alert("shared").unwrap().read);
+        st.store.mark_alert_read("shared", false).unwrap();
         assert_eq!(priority["verification_pending"], false);
         st.store.mark_alert_read("slow-100", false).unwrap();
         let scoped = alert_mark_read(
@@ -10168,13 +10270,17 @@ mod tests {
             .0,
             StatusCode::SERVICE_UNAVAILABLE
         );
-        assert_eq!(
-            alerts_read_all(State(limited.clone()), headers_for_test.clone())
-                .await
-                .unwrap()
-                .0["marked"],
-            0
-        );
+        let incomplete = alerts_read_all(
+            State(limited.clone()),
+            headers_for_test.clone(),
+            Query(HashMap::new()),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(incomplete["marked"], 0);
+        assert_eq!(incomplete["incomplete"], true);
+        assert_eq!(incomplete["ok"], false);
         assert!(!st.store.get_alert("shared").unwrap().read);
         http_status.store(503, Ordering::SeqCst);
         assert_eq!(
@@ -10249,7 +10355,26 @@ mod tests {
             .await
             .unwrap()
             .0;
+            assert_eq!(second["page_reset"], true);
             assert_eq!(second["alerts"][0]["id"], "new-100");
+            let boundary = second["next_cursor"].as_str().unwrap();
+            authority.store(true, Ordering::SeqCst);
+            http_status.store(200, Ordering::SeqCst);
+            let restored_all = list_alerts(
+                State(st.clone()),
+                headers_for_test.clone(),
+                Query(HashMap::from([
+                    ("limit".into(), "1".into()),
+                    ("after".into(), boundary.to_owned()),
+                ])),
+            )
+            .await
+            .unwrap()
+            .0;
+            assert_eq!(restored_all["page_reset"], true);
+            assert_eq!(restored_all["alerts"][0]["id"], "shared");
+            http_status.store(code, Ordering::SeqCst);
+            authority.store(false, Ordering::SeqCst);
             assert_eq!(second["verification_pending"], false);
             for read in [false, true] {
                 st.store.mark_alert_read("shared", read).unwrap();
@@ -10286,7 +10411,7 @@ mod tests {
         headers.insert(header::COOKIE, "session=alert-check".parse().unwrap());
         let list = || list_alerts(State(st.clone()), headers.clone(), Query(HashMap::new()));
         let one = || alert_mark_read(State(st.clone()), headers.clone(), Path("shared".into()));
-        let all = || alerts_read_all(State(st.clone()), headers.clone());
+        let all = || alerts_read_all(State(st.clone()), headers.clone(), Query(HashMap::new()));
         assert_eq!(
             list().await.unwrap().0["alerts"][0]["can_acknowledge"],
             true

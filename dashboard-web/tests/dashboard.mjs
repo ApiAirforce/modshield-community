@@ -46,6 +46,7 @@ let saved;
 const assets = new Map();
 
 let olderUnread = false;
+let partialOrder;
 let paginated = false;
 let managerVerified = false;
 const protectedAlert = {
@@ -99,17 +100,17 @@ async function respond(route) {
       // Only a live Discord grant can reveal this newer warning.
       rows.unshift({...protectedAlert, scope, created_unix:1400, can_retry_check:false, can_acknowledge:true});
     }
-    const prefix = scoped ? (teamViewer || granted ? "visible:" : "limited:") : "";
-    const reset = !!after && scoped && !after.startsWith(prefix);
+    const prefix = teamViewer || granted ? "v2:0:visible:" : "v2:0:limited:";
+    const reset = !!after && !after.startsWith(prefix);
     const start = after && !reset ? rows.findIndex(a => prefix + a.created_unix + ":" + a.id === after) + 1 : 0;
     const alerts = rows.slice(start, start + 100);
     const more = rows.length > start + 100;
     const end = alerts.at(-1);
     return send({alerts, scopes:["guild:100",scope], page_reset:reset,
-      verification_pending:pending, has_more:more,
+      verification_pending:pending, verification_start:0, has_more:more,
       next_cursor:more ? prefix + end.created_unix + ":" + end.id : null, can_mark_all:false});
   }
-  if (path === "/api/alerts") return send({alerts:[protectedAlert, ordinaryAlert], can_mark_all:olderUnread || !ordinaryAlert.read || protectedAlert.can_acknowledge});
+  if (path === "/api/alerts") return send({alerts:[protectedAlert, ordinaryAlert], verification_start:3, can_mark_all:olderUnread || !ordinaryAlert.read || protectedAlert.can_acknowledge});
   if (path === "/api/alerts/ticket/read" && request.method() === "POST") {
     if (protectedAlert.can_retry_check) {
       protectedAlert.read = true;
@@ -120,6 +121,11 @@ async function respond(route) {
     return send({error:"You cannot acknowledge this alert"}, 403);
   }
   if (path === "/api/alerts/read-all" && request.method() === "POST") {
+    if (olderUnread) {
+      partialOrder = url.searchParams.get("start");
+      olderUnread = false;
+      return send({ok:false, incomplete:true, marked:1});
+    }
     ordinaryAlert.read = true;
     olderUnread = false;
     return send({marked:1});
@@ -321,6 +327,9 @@ try {
     return named("Mark all read")?.disabled && named("Refresh")?.disabled === false;
   });
   assert.equal(olderUnread,false);
+  assert.equal(partialOrder,"3");
+  const incompleteNotice = page.getByText(/Alerts there may still be unread/);
+  await incompleteNotice.waitFor();
   const retryCheck = page.getByRole("button",{name:"Verify access and mark read",exact:true});
   assert.equal(await retryCheck.count(),0);
   assert.match(await page.getByText("Check ticket placement",{exact:true}).locator("xpath=ancestor::li[1]").innerText(), /unread/i);
@@ -329,6 +338,7 @@ try {
   await refreshAlerts.click();
   const serverFilter = page.getByRole("combobox",{name:"Server",exact:true});
   await serverFilter.waitFor();
+  await incompleteNotice.waitFor({state:"detached"});
   const warningTitle = page.getByText("Check ticket placement",{exact:true});
   const nextAlerts = page.getByRole("button",{name:"Older alerts",exact:true});
   const previousAlerts = page.getByRole("button",{name:"Newer alerts",exact:true});

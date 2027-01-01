@@ -53,15 +53,19 @@
   let cursors = $state<string[]>([]);
   let nextCursor = $state("");
   let verificationPending = $state(false);
+  let verificationStart = $state<number | undefined>(undefined);
+  let incomplete = $state(false);
   const pageSize = 100;
   let err = $state<string | null>(null);
   let seq = 0;
 
-  async function load(history: string[] = cursors, server = guild) {
+  async function load(history: string[] = cursors, server = guild, keepOrder = false, partial = false) {
     const my = ++seq;
     loading = true;
     err = null;
+    incomplete = partial;
     const params = new URLSearchParams({ limit: String(pageSize) });
+    if (keepOrder && verificationStart !== undefined) params.set("start", String(verificationStart));
     if (server) params.set("guild", server);
     if (history.length) params.set("after", history[history.length - 1]);
     const r = await api<{
@@ -71,6 +75,7 @@
       next_cursor?: string | null;
       verification_pending?: boolean;
       page_reset?: boolean;
+      verification_start?: number;
     }>("/api/alerts?" + params.toString());
     if (my !== seq) return;
     loading = false;
@@ -83,6 +88,7 @@
       err = r.body.error || "Failed to load alerts";
       return;
     }
+    verificationStart = r.body.verification_start;
     cursors = r.body.page_reset ? [] : history;
     guild = server;
     guilds = [...new Set((r.body.scopes ?? []).filter(s => s.startsWith("guild:")).map(s => s.slice(6)))];
@@ -104,10 +110,11 @@
     const my = ++seq;
     loading = true;
     err = null;
+    const order = verificationStart === undefined ? "" : "?start=" + verificationStart;
     const path = id === undefined
-      ? "/api/alerts/read-all"
+      ? "/api/alerts/read-all" + order
       : `/api/alerts/${encodeURIComponent(id)}/read`;
-    const result = await api(path, { method: "POST" });
+    const result = await api<{ incomplete?: boolean }>(path, { method: "POST" });
     if (my !== seq) return;
     if (!result.ok) {
       loading = false;
@@ -115,7 +122,7 @@
       return;
     }
     // A bulk update may skip protected alerts. Reload the server's view.
-    await load();
+    await load(cursors, guild, true, result.body.incomplete === true);
   }
 
   function canMark(a: Alert): boolean {
@@ -168,6 +175,11 @@
       </select>
     </label>
   {/if}
+  {#if incomplete}
+    <p class="text-sm text-muted-foreground" role="status">
+      Some servers could not be verified. Alerts there may still be unread. Refresh to retry or select a server.
+    </p>
+  {/if}
   {#if verificationPending}
     <p class="text-sm text-muted-foreground" role="status">
       {guild ? "Discord access could not be verified. Refresh to try again." : "Some Discord access checks are pending. Select a server to check it separately."}
@@ -182,7 +194,7 @@
     <p class="text-sm text-muted-foreground">Loading…</p>
   {/if}
 
-  {#if !loading && !err && !verificationPending && !cursors.length && alerts.length === 0}
+  {#if !loading && !err && !verificationPending && !incomplete && !cursors.length && alerts.length === 0}
     <Card>
       <CardContent class="flex flex-col items-center gap-2 py-12 text-center">
         <Bell class="h-8 w-8 text-muted-foreground/50" />
@@ -253,7 +265,7 @@
   {#if cursors.length || nextCursor}
     <nav aria-label="Alert pages" class="flex flex-wrap items-center justify-between gap-2">
       <Button type="button" size="sm" variant="outline" disabled={loading || !cursors.length}
-        onclick={() => void load(cursors.slice(0, -1))}>Newer alerts</Button>
+        onclick={() => void load(cursors.slice(0, -1), guild, true)}>Newer alerts</Button>
       <span class="text-xs text-muted-foreground" aria-live="polite">Page {cursors.length + 1}</span>
       <Button type="button" size="sm" variant="outline" disabled={loading || !nextCursor}
         onclick={() => void load([...cursors, nextCursor])}>Older alerts</Button>
