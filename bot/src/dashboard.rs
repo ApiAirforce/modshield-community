@@ -3147,7 +3147,7 @@ struct AlertBudget {
     active: tokio::sync::Semaphore,
     batches: tokio::sync::Semaphore,
     offsets: std::sync::Mutex<HashMap<(String, String, AlertQuery), usize>>,
-    identity_starts: std::sync::Mutex<HashMap<(String, String, String), usize>>,
+    identity_starts: std::sync::Mutex<HashMap<(String, String, String), Arc<usize>>>,
     recent: std::sync::Mutex<std::collections::VecDeque<(std::time::Instant, String)>>,
     total: usize,
     per_account: usize,
@@ -3352,12 +3352,21 @@ async fn verify_alert_servers(
                 guild.clone(),
             );
             let starts = &st.alert_budget.identity_starts;
-            let first = starts
-                .lock()
-                .ok()
-                .and_then(|map| map.get(&key).copied())
-                .unwrap_or(0)
-                % users.len();
+            // Each Arc identifies one generation, including two consecutive
+            // successes at index zero. Hold the snapshot, never the mutex,
+            // while Discord is queried. An evicted snapshot cannot rotate a
+            // newer entry for the same key.
+            let snapshot = if users.len() > 1 {
+                starts.lock().ok().map(|mut map| {
+                    if map.len() >= 1024 && !map.contains_key(&key) {
+                        map.clear();
+                    }
+                    map.entry(key.clone()).or_default().clone()
+                })
+            } else {
+                None
+            };
+            let first = snapshot.as_deref().copied().unwrap_or(0) % users.len();
             let lookup = async {
                 let path = format!("{origin}/guilds/{guild}");
                 let server = match reads.get(&path, auth).await {
@@ -3412,19 +3421,23 @@ async fn verify_alert_servers(
                 .await
                 .ok()
                 .and_then(Result::ok);
-            if users.len() > 1 {
-                // A successful lookup should stay first for an immediate click.
-                // Only advance after an incomplete pass. Fetch every grant live.
-                let next = match &result {
-                    Some(Some(uid)) => users.iter().position(|u| *u == uid.as_str()).unwrap_or(0),
-                    Some(None) => first,
-                    None => (first + 1) % users.len(),
-                };
+            if let Some(snapshot) = snapshot {
                 if let Ok(mut map) = starts.lock() {
-                    if map.len() >= 1024 && !map.contains_key(&key) {
-                        map.clear();
+                    if let Some(current) = map.get_mut(&key) {
+                        match &result {
+                            Some(Some(uid)) => {
+                                let index =
+                                    users.iter().position(|u| *u == uid.as_str()).unwrap_or(0);
+                                *current = Arc::new(index);
+                            }
+                            // Only advance a still-current incomplete pass. A
+                            // late timeout cannot displace a newer live grant.
+                            None if Arc::ptr_eq(current, &snapshot) => {
+                                *current = Arc::new((first + 1) % users.len());
+                            }
+                            _ => {}
+                        }
                     }
-                    map.insert(key, next);
                 }
             }
             let uid = result?;
@@ -9780,12 +9793,39 @@ mod tests {
         .0;
         assert_eq!(inbox["alerts"][0]["id"], "warning-100");
         assert_eq!(inbox["alerts"][0]["can_acknowledge"], true);
+        let marked = alert_mark_read(
+            State(st.clone()),
+            many_headers.clone(),
+            Path("warning-100".into()),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(marked["ok"], true);
+        assert_eq!(st.alert_budget.recent.lock().unwrap().len(), 4);
+
+        // Start a real count at the already-successful index zero. While it
+        // is blocked on the aggregate lane, the selected server confirms the
+        // same index again. The late timeout must not rotate it to the end.
+        st.store.mark_alert_read("warning-100", false).unwrap();
+        let held = st.alert_budget.active.try_acquire_many(4).unwrap();
+        let stale_count = alerts_unread_count(State(st.clone()), many_headers.clone());
+        tokio::pin!(stale_count);
+        assert!(futures_util::FutureExt::now_or_never(stale_count.as_mut()).is_none());
+        let selected = list_alerts(State(st.clone()), many_headers.clone(), scoped("100"))
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(selected["alerts"][0]["can_acknowledge"], true);
+        assert_eq!(stale_count.await.unwrap().0["unread"], 0);
+        drop(held);
         let marked = alert_mark_read(State(st.clone()), many_headers, Path("warning-100".into()))
             .await
             .unwrap()
             .0;
         assert_eq!(marked["ok"], true);
-        assert_eq!(st.alert_budget.recent.lock().unwrap().len(), 4);
+        // The ordering hint never replaces a fresh server and member check.
+        assert_eq!(st.alert_budget.recent.lock().unwrap().len(), 2);
         server.abort();
         drop(st);
         std::fs::remove_file(path).unwrap();
