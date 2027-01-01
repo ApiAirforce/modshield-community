@@ -84,7 +84,7 @@ async function respond(route) {
     const scoped = url.searchParams.get("guild") === "999123";
     const second = url.searchParams.get("after") === "1234:notice-99";
     const rows = second ? [protectedAlert] : Array.from({length:100}, (_,i) => ({...ordinaryAlert, id:"notice-" + i}));
-    return send({alerts:scoped ? rows : [], scopes:["guild:100","guild:999123"], verification_pending:!scoped,
+    return send({alerts:scoped ? rows : [], scopes:["guild:100","guild:999123"], verification_pending:false,
       next_cursor: scoped && !second ? "1234:notice-99" : null, can_mark_all:false});
   }
   if (path === "/api/alerts") return send({alerts:[protectedAlert, ordinaryAlert], can_mark_all:olderUnread || !ordinaryAlert.read || protectedAlert.can_acknowledge});
@@ -305,8 +305,10 @@ try {
   paginated = true;
   protectedAlert.can_retry_check = true;
   await page.getByRole("button",{name:"Refresh",exact:true}).click();
-  await page.getByText(/Select a server to check it separately/).waitFor();
-  await page.getByRole("combobox",{name:"Server",exact:true}).selectOption("999123");
+  const serverFilter = page.getByRole("combobox",{name:"Server",exact:true});
+  await serverFilter.waitFor();
+  assert.equal(await page.getByText(/Select a server to check it separately/).count(),0);
+  await serverFilter.selectOption("999123");
   const nextAlerts = page.getByRole("button",{name:"Older alerts",exact:true});
   await nextAlerts.click();
   await retryCheck.waitFor();

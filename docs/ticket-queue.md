@@ -74,13 +74,10 @@ remove is not handled.
   channel, check **Alerts** in the dashboard. Use the channel ID in the
   alert to find the ticket in Discord, then run `!ticket status team`,
   `!ticket status user` or `!ticket status owner` to confirm its queue.
-  If Discord already shows the intended category, check it again after
-  outstanding edits have settled. A read alone does not clear an incident.
-  A successful repair cannot clear a conflicting move that is still in
-  flight, even after a restart. Once the delayed move arrives, repeat the
-  desired status command. Repeated edits to the same category and
-  incidents from before tracking began can have indistinguishable
-  outcomes. These stay flagged until the ticket closes.
+  Check the channel again after outstanding edits have settled. A manual
+  move can look identical to a delayed bot edit. A repair can correct the
+  current category, but edits without a confirmed response and incidents
+  from before tracking began stay flagged until the ticket closes.
   Marking an alert as read only acknowledges the notification.
 - Ticket warnings require a current team role or a live Discord management
   check. Team viewers can read them. If a check times out, select the

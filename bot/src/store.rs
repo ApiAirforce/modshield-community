@@ -429,14 +429,11 @@ impl TicketEdits {
         self.unknown |= *n > 1;
     }
 
-    pub(crate) fn confirmed(&mut self, previous: u64, target: u64) {
-        // This is the snapshot from BEFORE dispatch. Never subtract an older
-        // attempt for the current target. If two edits can explain the same
-        // observation, only ticket closure retires that uncertainty.
+    pub(crate) fn confirmed(&mut self, target: u64) {
+        // This is the snapshot from BEFORE dispatch. The response accounts
+        // only for the current attempt. Even a single older edit can appear
+        // to have landed if a human moves the ticket independently.
         self.unknown |= self.attempts.contains_key(&target);
-        if !self.unknown && previous != target && self.attempts.get(&previous) == Some(&1) {
-            self.attempts.remove(&previous);
-        }
     }
 }
 
@@ -3406,6 +3403,13 @@ impl RedbStore {
     pub(crate) fn ticket_edits(&self, channel: u64) -> Result<TicketEdits, String> {
         let r = self.db.begin_read().map_err(|e| e.to_string())?;
         let cfg = r.open_table(CONFIG).map_err(|e| e.to_string())?;
+        Self::ticket_edits_in(&cfg, channel)
+    }
+
+    fn ticket_edits_in(
+        cfg: &impl ReadableTable<&'static str, &'static str>,
+        channel: u64,
+    ) -> Result<TicketEdits, String> {
         let value = cfg
             .get(Self::moving_key(channel).as_str())
             .map_err(|e| e.to_string())?;
@@ -3503,13 +3507,15 @@ impl RedbStore {
         w.commit().map_err(|e| e.to_string())
     }
 
-    /// Persist the confirmed queue placement and release suppression together.
+    /// Persist placement, returning whether the journal permitted clearing the
+    /// incident in the same commit. A later move cannot account for an earlier one.
     /// A repair of the current status has no queue state to write.
     pub(crate) fn confirm_ticket_placement(
         &self,
         channel: u64,
         state: Option<&TicketQueueState>,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
+        let cleared;
         let w = self.db.begin_write().map_err(|e| e.to_string())?;
         {
             let mut cfg = w.open_table(CONFIG).map_err(|e| e.to_string())?;
@@ -3522,12 +3528,16 @@ impl RedbStore {
                 cfg.insert(key.as_str(), json.as_str())
                     .map_err(|e| e.to_string())?;
             }
-            cfg.remove(Self::moving_key(channel).as_str())
-                .map_err(|e| e.to_string())?;
-            cfg.remove(Self::incident_key(channel).as_str())
-                .map_err(|e| e.to_string())?;
+            cleared = state.is_none() || Self::ticket_edits_in(&cfg, channel)?.is_empty();
+            if cleared {
+                cfg.remove(Self::moving_key(channel).as_str())
+                    .map_err(|e| e.to_string())?;
+                cfg.remove(Self::incident_key(channel).as_str())
+                    .map_err(|e| e.to_string())?;
+            }
         }
-        self.commit_checked(w)
+        self.commit_checked(w)?;
+        Ok(cleared)
     }
 
     pub fn push_alert(&self, alert: &Alert) -> Result<(), String> {
