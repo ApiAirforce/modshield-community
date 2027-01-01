@@ -297,10 +297,20 @@ try {
   protectedAlert.can_retry_check = true;
   await page.getByRole("button",{name:"Refresh",exact:true}).click();
   await retryCheck.waitFor();
+  const priorViewport = page.viewportSize();
+  await page.setViewportSize({width:320,height:710});
+  await width("alert retry 320px");
+  const kindBox = await page.getByText("ticket_category_unconfirmed", {exact:true}).boundingBox();
+  const actionBox = await retryCheck.boundingBox();
+  assert.ok(kindBox && actionBox && kindBox.y + kindBox.height <= actionBox.y);
+  for (const rect of [kindBox, actionBox]) {
+    assert.ok(rect.x >= 0 && rect.x + rect.width <= 321);
+  }
   assert.equal(await markAll.isDisabled(),true);
   await retryCheck.click();
   await retryCheck.waitFor({state:"detached"});
   assert.equal(protectedAlert.read,true);
+  await page.setViewportSize(priorViewport);
   await nav("Servers");
   await heading("Servers");
   await width("servers");

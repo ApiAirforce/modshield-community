@@ -3054,21 +3054,60 @@ async fn live_alert_managers(
         async move {
             let lookup = async {
                 let path = format!("{origin}/guilds/{guild}");
-                let server = discord_get_url(&st.http, &path, auth).await?;
+                let server = match discord_get_url(&st.http, &path, auth).await {
+                    Ok(value) => value,
+                    Err(DiscordReadError::Missing) => return Ok(None),
+                    Err(DiscordReadError::Unavailable) => return Err(()),
+                };
+                if server["id"].as_str() != Some(guild.as_str())
+                    || server["owner_id"].as_str().is_none()
+                    || !server["roles"].as_array().is_some_and(|roles| {
+                        roles.iter().all(|role| {
+                            role["id"].is_string()
+                                && role["permissions"]
+                                    .as_str()
+                                    .is_some_and(|p| p.parse::<u64>().is_ok())
+                        })
+                    })
+                {
+                    return Err(());
+                }
+                let mut unavailable = false;
                 for user in users {
-                    let Some(member) =
-                        discord_get_url(&st.http, &format!("{path}/members/{user}"), auth).await
-                    else {
+                    let member =
+                        match discord_get_url(&st.http, &format!("{path}/members/{user}"), auth)
+                            .await
+                        {
+                            Ok(value) => value,
+                            Err(DiscordReadError::Missing) => continue,
+                            Err(DiscordReadError::Unavailable) => {
+                                unavailable = true;
+                                continue;
+                            }
+                        };
+                    if member["user"]["id"].as_str() != Some(*user)
+                        || !member["roles"]
+                            .as_array()
+                            .is_some_and(|assigned| assigned.iter().all(Value::is_string))
+                    {
+                        unavailable = true;
                         continue;
-                    };
+                    }
                     if discord_can_manage(&guild, user, &server, &member) {
-                        return Some(user.to_string());
+                        return Ok(Some(user.to_string()));
                     }
                 }
-                None
+                if unavailable {
+                    Err(())
+                } else {
+                    Ok(None)
+                }
             };
+            // Pending entries stay retryable on deadline, network failure,
+            // rate limit or bad payload. Only verified results leave pending.
             let uid = tokio::time::timeout(std::time::Duration::from_secs(3), lookup)
                 .await
+                .ok()?
                 .ok()?;
             Some((guild, uid))
         }
@@ -3133,7 +3172,7 @@ async fn alert_mark_read(
     if current.account_id == s.account_id && !verified.pending.is_empty() {
         return Err(deny(
             StatusCode::SERVICE_UNAVAILABLE,
-            "Discord permission check timed out. Please try again.",
+            "Discord access could not be verified. Please try again.",
         ));
     }
     if current.account_id != s.account_id || !can_ack_alert(&st, &current, &alert, &verified) {
@@ -8831,10 +8870,21 @@ async fn discord_all_guilds(http: &reqwest::Client, auth: &str) -> Vec<Value> {
 }
 
 async fn discord_get(http: &reqwest::Client, path: &str, auth: &str) -> Option<Value> {
-    discord_get_url(http, &format!("{DISCORD_API}{path}"), auth).await
+    discord_get_url(http, &format!("{DISCORD_API}{path}"), auth)
+        .await
+        .ok()
 }
 
-async fn discord_get_url(http: &reqwest::Client, url: &str, auth: &str) -> Option<Value> {
+enum DiscordReadError {
+    Missing,
+    Unavailable,
+}
+
+async fn discord_get_url(
+    http: &reqwest::Client,
+    url: &str,
+    auth: &str,
+) -> Result<Value, DiscordReadError> {
     let res = http
         .get(url)
         .header(header::AUTHORIZATION, auth)
@@ -8845,11 +8895,16 @@ async fn discord_get_url(http: &reqwest::Client, url: &str, auth: &str) -> Optio
         )
         .send()
         .await
-        .ok()?;
-    if !res.status().is_success() {
-        return None;
+        .map_err(|_| DiscordReadError::Unavailable)?;
+    if res.status() == StatusCode::NOT_FOUND {
+        return Err(DiscordReadError::Missing);
     }
-    res.json::<Value>().await.ok()
+    if !res.status().is_success() {
+        return Err(DiscordReadError::Unavailable);
+    }
+    res.json::<Value>()
+        .await
+        .map_err(|_| DiscordReadError::Unavailable)
 }
 
 /// Read one cookie value out of the `Cookie` request header.
@@ -9156,20 +9211,23 @@ mod tests {
         let (mut st, path) = test_dashboard_state();
         let authority = Arc::new(AtomicBool::new(true));
         let roles = authority.clone();
+        let http_status = Arc::new(std::sync::atomic::AtomicU16::new(200));
+        let member_status = http_status.clone();
         let router = axum::Router::new()
             .route(
                 "/guilds/999123",
                 get(|| async {
-                    Json(json!({"id":"999123","roles":[{"id":"7","permissions":"32"}]}))
+                    Json(json!({"id":"999123","owner_id":"42","roles":[{"id":"7","permissions":"32"}]}))
                 }),
             )
             .route(
                 "/guilds/999123/members/73",
                 get(move || {
                     let assigned = roles.load(Ordering::SeqCst);
+                    let status = StatusCode::from_u16(member_status.load(Ordering::SeqCst)).unwrap();
                     async move {
                         let roles = if assigned { vec!["7"] } else { vec![] };
-                        Json(json!({"user":{"id":"73"}, "roles":roles}))
+                        (status,Json(json!({"user":{"id":"73"}, "roles":roles})))
                     }
                 }),
             )
@@ -9313,6 +9371,27 @@ mod tests {
         st.store.mark_alert_read("shared", false).unwrap();
         assert_eq!(all().await.unwrap().0["marked"], 1);
         st.store.mark_alert_read("shared", false).unwrap();
+        for status in [429, 503] {
+            http_status.store(status, Ordering::SeqCst);
+            let retry = list().await.unwrap().0;
+            assert_eq!(retry["alerts"][0]["can_acknowledge"], false);
+            assert_eq!(retry["alerts"][0]["can_retry_check"], true);
+            assert_eq!(retry["can_mark_all"], false);
+            assert_eq!(one().await.unwrap_err().0, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(all().await.unwrap().0["marked"], 0);
+            assert!(!st.store.get_alert("shared").unwrap().read);
+            http_status.store(200, Ordering::SeqCst);
+            assert_eq!(one().await.unwrap().0["ok"], true);
+            assert!(st.store.get_alert("shared").unwrap().read);
+            st.store.mark_alert_read("shared", false).unwrap();
+        }
+        http_status.store(404, Ordering::SeqCst);
+        assert_eq!(one().await.unwrap_err().0, StatusCode::FORBIDDEN);
+        assert_eq!(
+            list().await.unwrap().0["alerts"][0]["can_retry_check"],
+            false
+        );
+        http_status.store(200, Ordering::SeqCst);
         authority.store(false, Ordering::SeqCst);
         assert_eq!(
             list().await.unwrap().0["alerts"][0]["can_acknowledge"],

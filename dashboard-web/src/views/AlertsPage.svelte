@@ -160,12 +160,12 @@
           )}
         >
           <CardHeader
-            class="flex flex-row items-start justify-between gap-2 space-y-0 pb-2"
+            class="flex flex-col items-stretch justify-between gap-3 space-y-0 pb-2 md:flex-row md:items-start"
           >
-            <div class="min-w-0">
+            <div class="min-w-0 [overflow-wrap:anywhere]">
               <div class="mb-1 flex flex-wrap items-center gap-1.5">
                 <Badge variant={sevVariant(a.severity)}>{a.severity}</Badge>
-                <Badge variant="default">{a.kind}</Badge>
+                <Badge variant="default" class="max-w-full whitespace-normal [overflow-wrap:anywhere]">{a.kind}</Badge>
                 {#if !a.read}
                   <Badge variant="admin">unread</Badge>
                 {/if}
@@ -178,7 +178,7 @@
                 {fmtWhen(a.created_unix)} · {a.scope}
               </p>
             </div>
-            <div class="flex shrink-0 flex-col gap-1">
+            <div class="flex min-w-0 flex-col gap-1 md:max-w-[45%] md:shrink-0">
               {#if a.href}
                 <a
                   href={a.href.startsWith("/") ? a.href : `/${a.href}`}
@@ -192,6 +192,7 @@
                   type="button"
                   size="sm"
                   variant="ghost"
+                  class="h-auto min-h-8 whitespace-normal py-1.5 text-center [overflow-wrap:anywhere]"
                   disabled={loading}
                   onclick={() => void acknowledge(a.id)}
                 >
