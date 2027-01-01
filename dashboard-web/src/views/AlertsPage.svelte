@@ -70,6 +70,7 @@
       scopes?: string[];
       next_cursor?: string | null;
       verification_pending?: boolean;
+      page_reset?: boolean;
     }>("/api/alerts?" + params.toString());
     if (my !== seq) return;
     loading = false;
@@ -82,7 +83,7 @@
       err = r.body.error || "Failed to load alerts";
       return;
     }
-    cursors = history;
+    cursors = r.body.page_reset ? [] : history;
     guild = server;
     guilds = [...new Set((r.body.scopes ?? []).filter(s => s.startsWith("guild:")).map(s => s.slice(6)))];
     nextCursor = r.body.next_cursor ?? "";
@@ -136,7 +137,7 @@
         type="button"
         variant="outline"
         size="sm"
-        onclick={() => void load()}
+        onclick={() => void load([])}
         disabled={loading}
       >
         Refresh

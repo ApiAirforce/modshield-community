@@ -47,6 +47,7 @@ const assets = new Map();
 
 let olderUnread = false;
 let paginated = false;
+let managerVerified = false;
 const protectedAlert = {
   id:"ticket", title:"Check ticket placement", scope:"guild:123",
   kind:"ticket_category_unconfirmed", can_acknowledge:true, severity:"warn", created_unix:1, read:false,
@@ -82,20 +83,31 @@ async function respond(route) {
   if (path === "/api/alerts/unread-count") return send({unread:2});
   if (path === "/api/alerts" && paginated) {
     const scoped = url.searchParams.get("guild") === "999123";
-    const second = url.searchParams.get("after") === "1234:notice-99";
+    const after = url.searchParams.get("after");
     const scope = "guild:999123";
-    const pending = scoped && protectedAlert.can_retry_check;
-    const rows = second
-      ? [{...protectedAlert, scope, can_retry_check:pending, can_acknowledge:false}]
-      : Array.from({length:100}, (_,i) => ({
-          ...ordinaryAlert, scope, id:"notice-" + i, created_unix:1333 - i,
-          read:true, can_acknowledge:false, can_retry_check:false,
-        }));
-    // All servers already has a full page of ordinary notices. The hidden
-    // warning becomes retryable only after a scoped access check.
-    return send({alerts:second && !scoped ? [] : rows, scopes:["guild:100",scope],
-      verification_pending:pending, has_more:scoped && !second,
-      next_cursor: scoped && !second ? "1234:notice-99" : null, can_mark_all:false});
+    const teamViewer = paginated === "team";
+    const granted = !teamViewer && scoped && managerVerified;
+    const pending = teamViewer ? protectedAlert.can_retry_check : scoped && !granted;
+    const rows = Array.from({length:paginated === "paging" ? 101 : 100}, (_,i) => ({
+      ...ordinaryAlert, scope, id:"notice-" + i, created_unix:1333 - i,
+      read:true, can_acknowledge:false, can_retry_check:false,
+    }));
+    if (teamViewer) {
+      // The team role grants visibility on both lists while Discord is down.
+      rows.push({...protectedAlert, scope, can_retry_check:pending, can_acknowledge:false});
+    } else if (granted) {
+      // Only a live Discord grant can reveal this newer warning.
+      rows.unshift({...protectedAlert, scope, created_unix:1400, can_retry_check:false, can_acknowledge:true});
+    }
+    const prefix = scoped ? (teamViewer || granted ? "visible:" : "limited:") : "";
+    const reset = !!after && scoped && !after.startsWith(prefix);
+    const start = after && !reset ? rows.findIndex(a => prefix + a.created_unix + ":" + a.id === after) + 1 : 0;
+    const alerts = rows.slice(start, start + 100);
+    const more = rows.length > start + 100;
+    const end = alerts.at(-1);
+    return send({alerts, scopes:["guild:100",scope], page_reset:reset,
+      verification_pending:pending, has_more:more,
+      next_cursor:more ? prefix + end.created_unix + ":" + end.id : null, can_mark_all:false});
   }
   if (path === "/api/alerts") return send({alerts:[protectedAlert, ordinaryAlert], can_mark_all:olderUnread || !ordinaryAlert.read || protectedAlert.can_acknowledge});
   if (path === "/api/alerts/ticket/read" && request.method() === "POST") {
@@ -312,22 +324,62 @@ try {
   const retryCheck = page.getByRole("button",{name:"Verify access and mark read",exact:true});
   assert.equal(await retryCheck.count(),0);
   assert.match(await page.getByText("Check ticket placement",{exact:true}).locator("xpath=ancestor::li[1]").innerText(), /unread/i);
-  paginated = true;
-  protectedAlert.can_retry_check = true;
-  await page.getByRole("button",{name:"Refresh",exact:true}).click();
+  paginated = "manager";
+  const refreshAlerts = page.getByRole("button",{name:"Refresh",exact:true});
+  await refreshAlerts.click();
   const serverFilter = page.getByRole("combobox",{name:"Server",exact:true});
   await serverFilter.waitFor();
+  const warningTitle = page.getByText("Check ticket placement",{exact:true});
+  const nextAlerts = page.getByRole("button",{name:"Older alerts",exact:true});
+  const previousAlerts = page.getByRole("button",{name:"Newer alerts",exact:true});
+  const pendingAccess = page.getByText("Discord access could not be verified. Refresh to try again.",{exact:true});
   assert.equal(await page.getByText("Notice",{exact:true}).count(),100);
-  assert.equal(await page.getByText("Check ticket placement",{exact:true}).count(),0);
+  assert.equal(await warningTitle.count(),0);
+  assert.equal(await nextAlerts.count(),0);
   assert.equal(await page.getByText(/Select a server to check it separately/).count(),0);
   await serverFilter.selectOption("999123");
-  const pendingAccess = page.getByText("Discord access could not be verified. Refresh to try again.",{exact:true});
   await pendingAccess.waitFor();
-  const nextAlerts = page.getByRole("button",{name:"Older alerts",exact:true});
+  assert.equal(await warningTitle.count(),0);
+  assert.equal(await nextAlerts.count(),0);
+  managerVerified = true;
+  await refreshAlerts.click();
+  await pendingAccess.waitFor({state:"detached"});
+  await warningTitle.waitFor();
+  assert.equal(await pending.count(),1);
+
+  // The pending list also has an older page. A successful check during
+  // navigation returns page one with the newly visible warning at the top.
+  paginated = "paging";
+  managerVerified = false;
+  await refreshAlerts.click();
+  await pendingAccess.waitFor();
+  assert.equal(await warningTitle.count(),0);
+  managerVerified = true;
+  await nextAlerts.click();
+  await warningTitle.waitFor();
+  assert.ok(await previousAlerts.isDisabled());
+  await page.getByText("Page 1",{exact:true}).waitFor();
+  await nextAlerts.click();
+  await page.getByText("Page 2",{exact:true}).waitFor();
+  assert.equal(await warningTitle.count(),0);
+  await refreshAlerts.click();
+  await warningTitle.waitFor();
+  assert.ok(await previousAlerts.isDisabled());
+
+  // A team viewer sees an older warning on both lists, but the action
+  // must still verify the current permission before marking it read.
+  paginated = "team";
+  protectedAlert.can_retry_check = true;
+  await serverFilter.selectOption("");
+  await page.getByText(/Select a server to check it separately/).waitFor();
+  await nextAlerts.click();
+  await retryCheck.waitFor();
+  await serverFilter.selectOption("999123");
+  await pendingAccess.waitFor();
   await nextAlerts.click();
   await retryCheck.waitFor();
   assert.ok(await pendingAccess.isVisible());
-  await page.getByRole("button",{name:"Newer alerts",exact:true}).click();
+  await previousAlerts.click();
   await retryCheck.waitFor({state:"detached"});
   await nextAlerts.click();
   await retryCheck.waitFor();
