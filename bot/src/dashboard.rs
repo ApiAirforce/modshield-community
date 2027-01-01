@@ -2999,7 +2999,7 @@ async fn live_alert_managers(
     scopes: std::collections::BTreeSet<String>,
 ) -> HashMap<String, String> {
     use futures_util::{stream, StreamExt};
-    let verified = HashMap::new();
+    let mut verified = HashMap::new();
     if scopes.is_empty() || st.bot_token.is_empty() {
         return verified;
     }
@@ -3056,11 +3056,18 @@ async fn live_alert_managers(
             Some((guild, uid))
         }
     });
-    lookups
-        .buffer_unordered(4)
-        .filter_map(std::future::ready)
-        .collect()
-        .await
+    // Bound the *whole* request as well as each guild. Retain all completed
+    // verifications and cancel queued and in-flight work on deadline.
+    let mut results = lookups.buffer_unordered(4);
+    let collect = async {
+        while let Some(result) = results.next().await {
+            if let Some((guild, uid)) = result {
+                verified.insert(guild, uid);
+            }
+        }
+    };
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), collect).await;
+    verified
 }
 
 fn can_ack_alert(
@@ -9141,7 +9148,7 @@ mod tests {
                 }),
             )
             .route(
-                "/guilds/123",
+                "/guilds/:slow",
                 get(|| async { std::future::pending::<String>().await }),
             );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -9206,16 +9213,24 @@ mod tests {
         let scopes = alert_scopes_for_session(&st, &s);
         assert!(scopes.contains(&alert.scope));
         // A non-responsive guild must not consume the healthy guild's deadline.
-        let mut two = s.clone();
-        two.guilds.push(GuildInfo {
-            id: "123".into(),
-            name: "slow".into(),
-            icon: None,
-        });
-        let live =
-            live_alert_managers(&st, &two, ["guild:123".into(), alert.scope.clone()].into()).await;
+        let mut many = s.clone();
+        let mut targets = std::collections::BTreeSet::from([alert.scope.clone()]);
+        for id in std::iter::once(123).chain(999200..999239) {
+            many.guilds.push(GuildInfo {
+                id: id.to_string(),
+                name: "slow".into(),
+                icon: None,
+            });
+            targets.insert(format!("guild:{id}"));
+        }
+        let live = tokio::time::timeout(
+            std::time::Duration::from_secs(7),
+            live_alert_managers(&st, &many, targets),
+        )
+        .await
+        .expect("a Discord outage must not serialize all 40 timeouts");
         assert_eq!(live.get("999123").map(String::as_str), Some("73"));
-        assert!(!live.contains_key("123"));
+        assert_eq!(live.len(), 1);
         // Keep this session and its team role fixed across Discord revocation.
         assert!(s.manages("999123"));
         put_session(&st, "alert-check", s.clone());

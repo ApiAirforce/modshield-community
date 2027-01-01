@@ -718,6 +718,25 @@ async fn set_parent(
     }
 }
 
+/// Re-establish proof on a manual repair when the category already matches.
+/// This requires the actual PATCH response for this guild, ticket and parent.
+async fn reconfirm_parent(
+    http: &Http,
+    guild_id: GuildId,
+    channel: ChannelId,
+    parent: ChannelId,
+) -> bool {
+    with_slots(|slots| {
+        if let Some(slot) = slots.get_mut(&channel.get()) {
+            slot.pending_clear = None;
+        }
+    });
+    let edit = EditChannel::new().category(Some(parent));
+    channel.edit(http, edit).await.is_ok_and(|edited| {
+        edited.id == channel && edited.guild_id == guild_id && edited.parent_id == Some(parent)
+    })
+}
+
 enum Placement {
     Skipped,
     AlreadyThere(ChannelId),
@@ -1099,31 +1118,37 @@ async fn run_command(
             // after an admin fixed the category); no state write.
             guard.mark_applied(message.id.get());
             let placed = place(ctx.http(), guild_id, channel, cfg, &tier, target).await;
-            let unconfirmed = matches!(placed, Err(ApplyError::NeedsReconciliation(_)));
+            let mut unconfirmed = matches!(placed, Err(ApplyError::NeedsReconciliation(_)));
             let text = match placed {
                 Ok(Placement::Skipped) => format!(
                     "Ticket is already **{}**. No category applies, so placement was not checked.",
                     target.label()
                 ),
-                Ok(Placement::AlreadyThere(parent))
-                    if !with_slots(|slots| {
+                Ok(Placement::AlreadyThere(_))
+                    if !reconciliation_notified(channel.get())
+                        && !store.ticket_alert_active(channel.get()) =>
+                {
+                    format!("Ticket is already **{}**.", target.label())
+                }
+                Ok(
+                    placement @ Placement::Moved { target: parent, .. }
+                    | placement @ Placement::AlreadyThere(parent),
+                ) => {
+                    let retry = with_slots(|slots| {
                         slots
                             .get(&channel.get())
                             .is_some_and(|slot| slot.pending_clear == Some(parent))
-                    }) =>
-                {
-                    if reconciliation_notified(channel.get())
-                        || store.ticket_alert_active(channel.get())
-                    {
-                        format!("Ticket currently appears in **{}**. A previous edit is still unconfirmed. Check the category again and retry if it changes.", target.label())
-                    } else {
-                        format!("Ticket is already **{}**.", target.label())
-                    }
-                }
-                // Retry a failed database clear only with proof of the earlier
-                // confirmed PATCH to this exact category under the channel guard.
-                Ok(Placement::Moved { target: parent, .. } | Placement::AlreadyThere(parent)) => {
-                    if let Err(e) = clear_incident(store, channel.get()) {
+                    });
+                    // After restart an explicit command may prove placement with
+                    // a fresh PATCH. Never treat a category read as proof.
+                    let confirmed = matches!(placement, Placement::Moved { .. })
+                        || retry
+                        || reconfirm_parent(ctx.http(), guild_id, channel, parent).await;
+                    if !confirmed {
+                        unconfirmed = true;
+                        format!("Ticket currently appears in **{}**. The repair was not confirmed. Check the category and retry the command.", target.label())
+                    } else if let Err(e) = clear_incident(store, channel.get()) {
+                        unconfirmed = true;
                         with_slots(|slots| {
                             slots.entry(channel.get()).or_default().pending_clear = Some(parent)
                         });
@@ -1131,7 +1156,7 @@ async fn run_command(
                         "Category confirmed, but the alert state could not be saved. Please run the command again.".to_string()
                     } else {
                         format!(
-                            "Ticket is already **{}**; moved it to its category.",
+                            "Ticket is already **{}**; confirmed its category.",
                             target.label()
                         )
                     }
@@ -1781,6 +1806,7 @@ mod tests {
     /// What a category edit does in the mock Discord server.
     #[derive(Clone, Copy, PartialEq)]
     enum Edit {
+        Confirmed,
         /// Applied, only the answer is lost (500).
         LostAck,
         /// Definitively rejected (403); not applied.
@@ -1843,6 +1869,10 @@ mod tests {
                 let target = body["parent_id"].as_str().unwrap().to_string();
                 self.moves.push(target.clone());
                 match edit {
+                    Edit::Confirmed => {
+                        self.parent = target;
+                        self.readable = true;
+                    }
                     Edit::LostAck => {
                         self.parent = target;
                         self.readable = true;
@@ -2228,7 +2258,8 @@ mod tests {
         moving_cfg().save_for_guild(s, "1").unwrap();
         s.remember_ticket("1", ch, 42).unwrap();
         save_state(s, "1", ch, 42, QueueStatus::WaitingTeam);
-        let discord = MovingDiscord::start(ch, &[Edit::Delayed, Edit::LostAck]).await;
+        let discord =
+            MovingDiscord::start(ch, &[Edit::Delayed, Edit::Rejected, Edit::LostAck]).await;
         discord.ticket.lock().unwrap().reject_messages = true;
         route_batch(&discord.http, s, gid, cid, &[reply(800, 7)]).await;
         assert!(s.ticket_alert_active(ch));
@@ -2307,6 +2338,62 @@ mod tests {
         warn().await;
         assert!(s.ticket_alert_active(ch));
         assert_eq!(s.list_alerts(10).len(), 1);
+        forget_channel(ch);
+    }
+
+    #[tokio::test]
+    async fn manual_repair_reconfirms_after_restart_without_changing_parent() {
+        let ch = 9_000_048;
+        let gid = GuildId::new(1);
+        let db = TempDb::new("repair-restart");
+        let s = &db.store;
+        moving_cfg().save_for_guild(s, "1").unwrap();
+        s.remember_ticket("1", ch, 42).unwrap();
+        save_state(s, "1", ch, 42, QueueStatus::WaitingTeam);
+        let discord =
+            MovingDiscord::start(ch, &[Edit::Confirmed, Edit::LostAck, Edit::Confirmed]).await;
+        let cid = ChannelId::new(ch);
+        discord.ticket.lock().unwrap().reject_messages = true;
+        warn_reconciliation(&discord.http, s, gid, cid, "unconfirmed").await;
+        assert!(s.ticket_alert_active(ch));
+        {
+            let mut t = discord.ticket.lock().unwrap();
+            t.reject_messages = false;
+            t.parent = "9002".into();
+        }
+        let mut msg = Message::default();
+        msg.author.id = UserId::new(7);
+        msg.guild_id = Some(gid);
+        msg.channel_id = cid;
+        let repair = StatusCommand::Set(QueueStatus::WaitingTeam);
+        msg.id = serenity::all::MessageId::new(811);
+        let guard = ChannelGuard::try_acquire(ch).unwrap();
+        s.fail_next_commit
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        run_command(&discord.http, s, &msg, gid, repair, &guard).await;
+        assert!(s.ticket_alert_active(ch));
+        assert_eq!(discord.ticket.lock().unwrap().parent, "9001");
+        assert!(discord
+            .ticket
+            .lock()
+            .unwrap()
+            .answers
+            .last()
+            .unwrap()
+            .contains("could not be saved"));
+        drop(guard);
+        forget_channel(ch);
+        let reopened = db.reopen();
+        let s = &reopened.store;
+        let guard = ChannelGuard::try_acquire(ch).unwrap();
+        for (id, pending) in [(812, true), (813, false)] {
+            msg.id = serenity::all::MessageId::new(id);
+            run_command(&discord.http, s, &msg, gid, repair, &guard).await;
+            assert_eq!(s.ticket_alert_active(ch), pending);
+            assert_eq!(discord.ticket.lock().unwrap().parent, "9001");
+        }
+        assert_eq!(discord.ticket.lock().unwrap().moves.len(), 3);
+        drop(guard);
         forget_channel(ch);
     }
 
