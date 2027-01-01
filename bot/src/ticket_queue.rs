@@ -2868,6 +2868,7 @@ mod tests {
         for (ch, script, flagged) in cases {
             let discord = MovingDiscord::start(ch, script).await;
             let db = TempDb::new(&format!("rollback-{ch}"));
+            save_state(&db.store, "1", ch, 42, QueueStatus::WaitingTeam);
             db.store
                 .fail_next_commit
                 .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -2890,10 +2891,26 @@ mod tests {
                 flagged,
                 "{err}"
             );
-            let ticket = discord.ticket.lock().unwrap();
-            assert_eq!(ticket.moves, ["9002", "9001"]);
-            if !flagged {
-                assert_eq!(ticket.parent, "9001");
+            {
+                let ticket = discord.ticket.lock().unwrap();
+                assert_eq!(ticket.moves, ["9002", "9001"]);
+                if !flagged {
+                    assert_eq!(ticket.parent, "9001");
+                }
+            }
+            forget_channel(ch);
+            let reopened = db.reopen();
+            assert_eq!(
+                saved_status(&reopened.store, "1", ch),
+                Some(QueueStatus::WaitingTeam)
+            );
+            let outstanding = reopened.store.ticket_edits(ch).unwrap();
+            assert_eq!(outstanding.is_empty(), !flagged);
+            if flagged {
+                assert_eq!(outstanding.attempts.get(&9002), Some(&1));
+                if !matches!(script[1], Edit::Rejected) {
+                    assert_eq!(outstanding.attempts.get(&9001), Some(&1));
+                }
             }
         }
     }

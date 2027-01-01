@@ -180,6 +180,7 @@ struct AppState {
     #[cfg(test)]
     alert_origin: Option<String>,
     alert_budget: Arc<AlertBudget>,
+    scoped_budget: Arc<AlertBudget>,
     store: Arc<RedbStore>,
     config: Arc<BotConfig>,
     /// Discord bot token — Discord API calls (guild list on OAuth login).
@@ -551,6 +552,7 @@ pub async fn serve(
         #[cfg(test)]
         alert_origin: None,
         alert_budget: Arc::new(AlertBudget::default()),
+        scoped_budget: Arc::new(AlertBudget::default()),
         store,
         config: config.clone(),
         bot_token,
@@ -2939,7 +2941,7 @@ async fn list_alerts(
         .map(|a| a.scope.clone())
         .collect();
     let all = pending_ticket_scopes(&alerts);
-    let order = if requested.is_some() {
+    let mut order: Vec<String> = if requested.is_some() {
         // Always check an eligible selected server, including empty inboxes.
         // Neither the lookup nor its retry banner should reveal hidden rows.
         candidates.clone()
@@ -2950,7 +2952,21 @@ async fn list_alerts(
             .cloned()
             .collect()
     };
-    let verified = verify_alert_servers(&st, &s, order).await;
+    let query = if requested.is_some() {
+        AlertQuery::Scoped
+    } else {
+        AlertQuery::Inbox
+    };
+    if requested.is_none() {
+        st.alert_budget.rotate(
+            s.impersonator_id.as_deref().unwrap_or(&s.account_id),
+            &s.account_id,
+            query,
+            &mut order,
+            unread.len(),
+        );
+    }
+    let verified = verify_alert_servers(&st, &s, order, query).await;
     let current = require_session(&st, &headers)?;
     if current.account_id != s.account_id {
         return Err(deny(StatusCode::FORBIDDEN, "session changed"));
@@ -3015,7 +3031,15 @@ async fn alerts_unread_count(State(st): State<AppState>, headers: HeaderMap) -> 
     let s = require_session(&st, &headers)?;
     let scopes = alert_scopes_for_session(&st, &s);
     let unread = st.store.scoped_unread(&scopes);
-    let verified = live_alert_managers(&st, &s, pending_ticket_scopes(&unread)).await;
+    let mut order: Vec<_> = pending_ticket_scopes(&unread).into_iter().collect();
+    st.alert_budget.rotate(
+        s.impersonator_id.as_deref().unwrap_or(&s.account_id),
+        &s.account_id,
+        AlertQuery::Count,
+        &mut order,
+        0,
+    );
+    let verified = verify_alert_servers(&st, &s, order, AlertQuery::Count).await;
     let current = require_session(&st, &headers)?;
     if current.account_id != s.account_id {
         return Err(deny(StatusCode::FORBIDDEN, "session changed"));
@@ -3115,11 +3139,14 @@ fn team_can_ack(st: &AppState, session: &Session, guild: &str) -> bool {
     access_decision(false, claim, Access::Moderate)
 }
 
-// One budget per dashboard, shared by every router clone, user session and
-// alert endpoint. Charge each HTTP attempt, including member lookups, before
-// dispatch. Never wait for capacity or cache a positive authorization.
+// Partition the shared ceiling (16 calls/s, 8 per actor and 8 in flight)
+// evenly between scoped reads and other alert endpoints. Hidden rows in the
+// combined inbox must not consume any capacity for a selected server.
+// Only scheduling offsets survive a refresh, never Discord permissions.
 struct AlertBudget {
     active: tokio::sync::Semaphore,
+    batches: tokio::sync::Semaphore,
+    offsets: std::sync::Mutex<HashMap<(String, String, AlertQuery), usize>>,
     recent: std::sync::Mutex<std::collections::VecDeque<(std::time::Instant, String)>>,
     total: usize,
     per_account: usize,
@@ -3127,14 +3154,16 @@ struct AlertBudget {
 
 impl Default for AlertBudget {
     fn default() -> Self {
-        Self::new(16, 8)
+        Self::new(8, 4)
     }
 }
 
 impl AlertBudget {
     fn new(total: usize, per_account: usize) -> Self {
         Self {
-            active: tokio::sync::Semaphore::new(8),
+            active: tokio::sync::Semaphore::new(4),
+            batches: tokio::sync::Semaphore::new(8),
+            offsets: Default::default(),
             recent: Default::default(),
             total,
             per_account,
@@ -3161,17 +3190,70 @@ impl AlertBudget {
     }
 }
 
-async fn discord_alert_read(
-    st: &AppState,
-    session: &Session,
-    url: &str,
-    auth: &str,
-) -> Result<Value, DiscordReadError> {
-    let _permit = st
-        .alert_budget
-        .reserve(&session.account_id)
-        .ok_or(DiscordReadError::Unavailable)?;
-    discord_get_url(&st.http, url, auth).await
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum AlertQuery {
+    Scoped,
+    Inbox,
+    Count,
+    Acknowledge,
+}
+
+impl AlertBudget {
+    // Change the starting point on each new multi-server pass. Keep unread
+    // servers ahead of history. Even a perpetually slow first page cannot
+    // prevent later servers from getting a turn when the deadline expires.
+    fn rotate(
+        &self,
+        actor: &str,
+        effective: &str,
+        op: AlertQuery,
+        ids: &mut [String],
+        priority: usize,
+    ) {
+        if ids.len() < 2 {
+            return;
+        }
+        let Ok(mut offsets) = self.offsets.lock() else {
+            return;
+        };
+        let key = (actor.to_owned(), effective.to_owned(), op);
+        if offsets.len() >= 1024 && !offsets.contains_key(&key) {
+            offsets.clear();
+        }
+        let offset = offsets.entry(key).or_default();
+        let (unread, history) = ids.split_at_mut(priority);
+        for part in [unread, history] {
+            if !part.is_empty() {
+                part.rotate_left(*offset % part.len());
+            }
+        }
+        *offset = offset.wrapping_add(1);
+    }
+}
+
+struct AlertReads<'a> {
+    st: &'a AppState,
+    budget: &'a AlertBudget,
+    actor: &'a str,
+    wait: bool,
+}
+
+impl AlertReads<'_> {
+    async fn get(&self, url: &str, auth: &str) -> Result<Value, DiscordReadError> {
+        // Bulk checks may cross a rolling-window boundary within their
+        // existing per-server and whole-request deadlines. At most eight
+        // batches can wait, and no lock or permit is held during the pause.
+        let _permit = loop {
+            if let Some(permit) = self.budget.reserve(self.actor) {
+                break permit;
+            }
+            if !self.wait {
+                return Err(DiscordReadError::Unavailable);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        };
+        discord_get_url(&self.st.http, url, auth).await
+    }
 }
 
 #[derive(Default)]
@@ -3190,13 +3272,25 @@ async fn live_alert_managers(
     session: &Session,
     scopes: std::collections::BTreeSet<String>,
 ) -> AlertAuthority {
-    verify_alert_servers(st, session, scopes.into_iter().collect()).await
+    let mut order: Vec<_> = scopes.into_iter().collect();
+    st.alert_budget.rotate(
+        session
+            .impersonator_id
+            .as_deref()
+            .unwrap_or(&session.account_id),
+        &session.account_id,
+        AlertQuery::Acknowledge,
+        &mut order,
+        0,
+    );
+    verify_alert_servers(st, session, order, AlertQuery::Acknowledge).await
 }
 
 async fn verify_alert_servers(
     st: &AppState,
     session: &Session,
     scopes: Vec<String>,
+    query: AlertQuery,
 ) -> AlertAuthority {
     use futures_util::{stream, StreamExt};
     let mut verified = AlertAuthority::default();
@@ -3232,13 +3326,30 @@ async fn verify_alert_servers(
         })
         .collect();
     verified.pending.extend(candidates.iter().cloned());
+    let budget = if query == AlertQuery::Scoped {
+        &st.scoped_budget
+    } else {
+        &st.alert_budget
+    };
+    let Ok(_batch) = budget.batches.try_acquire() else {
+        return verified;
+    };
+    let reads = &AlertReads {
+        st,
+        budget,
+        actor: session
+            .impersonator_id
+            .as_deref()
+            .unwrap_or(&session.account_id),
+        wait: candidates.len() > 1,
+    };
     let lookups = stream::iter(candidates).map(|guild| {
         let auth = &auth;
         let users = &users;
         async move {
             let lookup = async {
                 let path = format!("{origin}/guilds/{guild}");
-                let server = match discord_alert_read(st, session, &path, auth).await {
+                let server = match reads.get(&path, auth).await {
                     Ok(value) => value,
                     Err(DiscordReadError::Missing) => return Ok(None),
                     Err(DiscordReadError::Unavailable) => return Err(()),
@@ -3258,14 +3369,7 @@ async fn verify_alert_servers(
                 }
                 let mut unavailable = false;
                 for user in users {
-                    let member = match discord_alert_read(
-                        st,
-                        session,
-                        &format!("{path}/members/{user}"),
-                        auth,
-                    )
-                    .await
-                    {
+                    let member = match reads.get(&format!("{path}/members/{user}"), auth).await {
                         Ok(value) => value,
                         Err(DiscordReadError::Missing) => continue,
                         Err(DiscordReadError::Unavailable) => {
@@ -9143,6 +9247,7 @@ mod tests {
             #[cfg(test)]
             alert_origin: None,
             alert_budget: Arc::new(AlertBudget::default()),
+            scoped_budget: Arc::new(AlertBudget::default()),
             store: Arc::new(RedbStore::open(db_path.to_str().unwrap()).unwrap()),
             config: Arc::new(BotConfig::default()),
             bot_token: String::new(),
@@ -9396,15 +9501,153 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn alert_checks_cover_five_servers_and_isolate_scoped_reads() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let (mut st, path) = test_dashboard_state();
+        let guild_hits = Arc::new(AtomicUsize::new(0));
+        let member_hits = Arc::new(AtomicUsize::new(0));
+        let allowed = Arc::new(AtomicBool::new(true));
+        let guilds = guild_hits.clone();
+        let members = member_hits.clone();
+        let grant = allowed.clone();
+        let router = axum::Router::new()
+            .route("/guilds/:guild", get(move |Path(guild): Path<String>| {
+                guilds.fetch_add(1, Ordering::SeqCst);
+                async move { Json(json!({"id":guild,"owner_id":"42","roles":[{"id":"7","permissions":"32"}]})) }
+            }))
+            .route("/guilds/:guild/members/73", get(move || {
+                members.fetch_add(1, Ordering::SeqCst);
+                let roles = if grant.load(Ordering::SeqCst) { vec!["7"] } else { vec![] };
+                async move { Json(json!({"user":{"id":"73"}, "roles":roles})) }
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        st.alert_origin = Some(format!("http://{}", listener.local_addr().unwrap()));
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        st.bot_token = "test-only".into();
+        let account: Account = serde_json::from_value(json!({
+            "id":"a","identities":[{"provider":"discord","provider_user_id":"73"}]
+        }))
+        .unwrap();
+        st.store.save_account(&account).unwrap();
+        let session = Session {
+            account_id: "a".into(),
+            display_name: "Test".into(),
+            guilds: (100..106)
+                .map(|id| GuildInfo {
+                    id: id.to_string(),
+                    name: "test".into(),
+                    icon: None,
+                })
+                .collect(),
+            expires_unix: i64::MAX,
+            impersonator_id: None,
+            impersonator_name: None,
+            impersonation_via: None,
+            guilds_refreshed_unix: 0,
+        };
+        put_session(&st, "alerts-default", session.clone());
+        let mut headers = HeaderMap::new();
+        headers.insert(header::COOKIE, "session=alerts-default".parse().unwrap());
+        let scoped = |id: &str| Query(HashMap::from([("guild".to_owned(), id.to_owned())]));
+        for id in 100..105 {
+            st.store
+                .push_alert(&Alert {
+                    id: format!("warning-{id}"),
+                    created_unix: id,
+                    scope: format!("guild:{id}"),
+                    severity: "warn".into(),
+                    kind: "ticket_category_unconfirmed".into(),
+                    title: "Placement".into(),
+                    body: String::new(),
+                    href: String::new(),
+                    read: false,
+                    meta: json!({}),
+                })
+                .unwrap();
+        }
+        // One slot left for the guild but no member lookup. No partial grant.
+        for _ in 0..3 {
+            assert!(st.scoped_budget.reserve("a").is_some());
+        }
+        let denied = list_alerts(State(st.clone()), headers.clone(), scoped("104"))
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(guild_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(member_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(denied["alerts"], json!([]));
+        assert_eq!(denied["verification_pending"], true);
+
+        // A delegated request verifies the effective account's member but is
+        // charged only to the actor even while the target's quota is spent.
+        let mut delegated = session.clone();
+        delegated.impersonator_id = Some("actor".into());
+        let verified = verify_alert_servers(
+            &st,
+            &delegated,
+            vec!["guild:104".into()],
+            AlertQuery::Scoped,
+        )
+        .await;
+        assert_eq!(verified.granted.get("104").map(String::as_str), Some("73"));
+        assert_eq!(
+            st.scoped_budget
+                .recent
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, actor)| actor == "actor")
+                .count(),
+            2
+        );
+
+        let all = list_alerts(State(st.clone()), headers.clone(), Query(HashMap::new()))
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(all["alerts"].as_array().unwrap().len(), 5);
+        assert!(all["alerts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["id"] == "warning-104"));
+        let count = alerts_unread_count(State(st.clone()), headers.clone())
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(count["unread"], 5);
+
+        // Hidden bulk rows cannot consume the scoped quota of the empty server.
+        allowed.store(false, Ordering::SeqCst);
+        let all = list_alerts(State(st.clone()), headers.clone(), Query(HashMap::new()))
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(all["alerts"], json!([]));
+        let empty = list_alerts(State(st.clone()), headers.clone(), scoped("105"))
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(empty["verification_pending"], false);
+        assert_eq!(empty["alerts"], json!([]));
+        allowed.store(true, Ordering::SeqCst);
+        let ack = alerts_read_all(State(st.clone()), headers).await.unwrap().0;
+        assert_eq!(ack["marked"], 5);
+        server.abort();
+        drop(st);
+        std::fs::remove_file(path).unwrap();
+    }
+
     #[test]
     fn alert_http_budget_is_shared_bounded_and_expires() {
         let budget = Arc::new(AlertBudget::default());
         let other = Arc::clone(&budget);
-        let all: Vec<_> = (0..8).map(|_| budget.reserve("a").unwrap()).collect();
+        let all: Vec<_> = (0..4).map(|_| budget.reserve("a").unwrap()).collect();
         assert!(other.reserve("b").is_none(), "shared in-flight cap");
         drop(all);
         assert!(other.reserve("a").is_none(), "per-account cap");
-        for _ in 0..8 {
+        for _ in 0..4 {
             assert!(other.reserve("b").is_some());
         }
         assert!(budget.reserve("c").is_none(), "global rolling cap");
@@ -9499,6 +9742,7 @@ mod tests {
         // This fixture replays many polling intervals without wall-clock delay.
         // Production caps are exercised separately and on live handlers below.
         st.alert_budget = Arc::new(AlertBudget::new(192, 96));
+        st.scoped_budget = Arc::new(AlertBudget::new(192, 96));
         st.store
             .create_team("ops", "Operators", "owner", 1)
             .unwrap();
@@ -9657,8 +9901,10 @@ mod tests {
         headers_for_test.insert(header::COOKIE, "session=revoked".parse().unwrap());
         let mut limited = st.clone();
         limited.alert_budget = Arc::new(AlertBudget::default());
-        for _ in 0..8 {
+        limited.scoped_budget = Arc::new(AlertBudget::default());
+        for _ in 0..4 {
             assert!(limited.alert_budget.reserve("a").is_some());
+            assert!(limited.scoped_budget.reserve("a").is_some());
         }
         let denied = list_alerts(
             State(limited.clone()),
