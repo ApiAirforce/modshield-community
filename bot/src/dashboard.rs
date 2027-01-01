@@ -9227,7 +9227,8 @@ mod tests {
                     let status = StatusCode::from_u16(member_status.load(Ordering::SeqCst)).unwrap();
                     async move {
                         let roles = if assigned { vec!["7"] } else { vec![] };
-                        (status,Json(json!({"user":{"id":"73"}, "roles":roles})))
+                        let body = json!({ "user": { "id": "73" }, "roles": roles });
+                        (status, Json(body))
                     }
                 }),
             )
