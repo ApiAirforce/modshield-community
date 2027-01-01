@@ -10,6 +10,7 @@
     href?: string;
     read?: boolean;
     can_acknowledge?: boolean;
+    can_retry_check?: boolean;
   };
 
   function fmtWhen(u: number): string {
@@ -186,7 +187,7 @@
                   Open
                 </a>
               {/if}
-              {#if canMark(a)}
+              {#if canMark(a) || (!a.read && a.can_retry_check)}
                 <Button
                   type="button"
                   size="sm"
@@ -194,7 +195,7 @@
                   disabled={loading}
                   onclick={() => void acknowledge(a.id)}
                 >
-                  Mark read
+                  {a.can_retry_check ? "Verify access and mark read" : "Mark read"}
                 </Button>
               {/if}
             </div>

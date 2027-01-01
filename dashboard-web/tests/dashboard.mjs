@@ -81,6 +81,11 @@ async function respond(route) {
   if (path === "/api/alerts/unread-count") return send({unread:2});
   if (path === "/api/alerts") return send({alerts:[protectedAlert, ordinaryAlert], can_mark_all:olderUnread || !ordinaryAlert.read || protectedAlert.can_acknowledge});
   if (path === "/api/alerts/ticket/read" && request.method() === "POST") {
+    if (protectedAlert.can_retry_check) {
+      protectedAlert.read = true;
+      protectedAlert.can_retry_check = false;
+      return send({ok:true});
+    }
     protectedAlert.can_acknowledge = false;
     return send({error:"You cannot acknowledge this alert"}, 403);
   }
@@ -286,7 +291,16 @@ try {
     return named("Mark all read")?.disabled && named("Refresh")?.disabled === false;
   });
   assert.equal(olderUnread,false);
+  const retryCheck = page.getByRole("button",{name:"Verify access and mark read",exact:true});
+  assert.equal(await retryCheck.count(),0);
   assert.match(await page.getByText("Check ticket placement",{exact:true}).locator("xpath=ancestor::li[1]").innerText(), /unread/i);
+  protectedAlert.can_retry_check = true;
+  await page.getByRole("button",{name:"Refresh",exact:true}).click();
+  await retryCheck.waitFor();
+  assert.equal(await markAll.isDisabled(),true);
+  await retryCheck.click();
+  await retryCheck.waitFor({state:"detached"});
+  assert.equal(protectedAlert.read,true);
   await nav("Servers");
   await heading("Servers");
   await width("servers");

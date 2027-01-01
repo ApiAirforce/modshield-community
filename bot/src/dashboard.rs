@@ -2917,7 +2917,15 @@ async fn list_alerts(
         .into_iter()
         .map(|alert| {
             let allowed = !alert.read && can_ack_alert(&st, &s, &alert, &verified);
+            let retry = !allowed
+                && !alert.read
+                && alert.kind == "ticket_category_unconfirmed"
+                && alert
+                    .scope
+                    .strip_prefix("guild:")
+                    .is_some_and(|guild| verified.pending.contains(guild));
             let mut item = json!(alert);
+            item["can_retry_check"] = json!(retry);
             item["can_acknowledge"] = json!(allowed);
             item
         })
@@ -2990,6 +2998,14 @@ fn team_can_ack(st: &AppState, session: &Session, guild: &str) -> bool {
     access_decision(false, claim, Access::Moderate)
 }
 
+#[derive(Default)]
+struct AlertAuthority {
+    granted: HashMap<String, String>,
+    // Only candidates whose check timed out or never completed. This is
+    // display state for a scoped retry, never authorization for a write.
+    pending: std::collections::HashSet<String>,
+}
+
 // Map a guild to its verified Discord identity, scoped to this request only.
 // Never hold a storage lock across a Discord call. Outages and timeouts must
 // leave unverified alerts unread without blocking ordinary notifications.
@@ -2997,9 +3013,9 @@ async fn live_alert_managers(
     st: &AppState,
     session: &Session,
     scopes: std::collections::BTreeSet<String>,
-) -> HashMap<String, String> {
+) -> AlertAuthority {
     use futures_util::{stream, StreamExt};
-    let mut verified = HashMap::new();
+    let mut verified = AlertAuthority::default();
     if scopes.is_empty() || st.bot_token.is_empty() {
         return verified;
     }
@@ -3031,6 +3047,7 @@ async fn live_alert_managers(
             .then(|| guild.to_owned())
         })
         .collect();
+    verified.pending.extend(candidates.iter().cloned());
     let lookups = stream::iter(candidates).map(|guild| {
         let auth = &auth;
         let users = &users;
@@ -3052,7 +3069,7 @@ async fn live_alert_managers(
             };
             let uid = tokio::time::timeout(std::time::Duration::from_secs(3), lookup)
                 .await
-                .ok()??;
+                .ok()?;
             Some((guild, uid))
         }
     });
@@ -3062,7 +3079,10 @@ async fn live_alert_managers(
     let collect = async {
         while let Some(result) = results.next().await {
             if let Some((guild, uid)) = result {
-                verified.insert(guild, uid);
+                verified.pending.remove(&guild);
+                if let Some(uid) = uid {
+                    verified.granted.insert(guild, uid);
+                }
             }
         }
     };
@@ -3074,7 +3094,7 @@ fn can_ack_alert(
     st: &AppState,
     session: &Session,
     alert: &Alert,
-    verified: &HashMap<String, String>,
+    verified: &AlertAuthority,
 ) -> bool {
     if alert.kind != "ticket_category_unconfirmed" {
         return true;
@@ -3083,7 +3103,7 @@ fn can_ack_alert(
         return false;
     };
     team_can_ack(st, session, guild)
-        || verified.get(guild).is_some_and(|uid| {
+        || verified.granted.get(guild).is_some_and(|uid| {
             st.store
                 .get_account(&session.account_id)
                 .is_some_and(|a| !a.disabled && a.has_identity("discord", uid))
@@ -3107,9 +3127,15 @@ async fn alert_mark_read(
     let verified = if alert.kind == "ticket_category_unconfirmed" {
         live_alert_managers(&st, &s, [alert.scope.clone()].into()).await
     } else {
-        HashMap::new()
+        AlertAuthority::default()
     };
     let current = require_session(&st, &headers)?;
+    if current.account_id == s.account_id && !verified.pending.is_empty() {
+        return Err(deny(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Discord permission check timed out. Please try again.",
+        ));
+    }
     if current.account_id != s.account_id || !can_ack_alert(&st, &current, &alert, &verified) {
         return Err(deny(StatusCode::FORBIDDEN, "not your alert"));
     }
@@ -9229,8 +9255,48 @@ mod tests {
         )
         .await
         .expect("a Discord outage must not serialize all 40 timeouts");
-        assert_eq!(live.get("999123").map(String::as_str), Some("73"));
-        assert_eq!(live.len(), 1);
+        assert_eq!(live.granted.get("999123").map(String::as_str), Some("73"));
+        assert_eq!(live.granted.len(), 1);
+        assert_eq!(live.pending.len(), 40);
+
+        // A healthy guild behind two entire stalled batches still gets
+        // its own fresh permission check when staff select the warning.
+        let mut delayed = s.clone();
+        for id in 100..108 {
+            delayed.guilds.push(GuildInfo {
+                id: id.to_string(),
+                name: "unavailable".into(),
+                icon: None,
+            });
+            let mut blocked = alert.clone();
+            blocked.scope = format!("guild:{id}");
+            blocked.id = format!("slow-{id}");
+            blocked.created_unix = 1;
+            st.store.push_alert(&blocked).unwrap();
+        }
+        put_session(&st, "delayed", delayed);
+        let mut slow_headers = HeaderMap::new();
+        slow_headers.insert(header::COOKIE, "session=delayed".parse().unwrap());
+        let inbox = list_alerts(
+            State(st.clone()),
+            slow_headers.clone(),
+            Query(HashMap::new()),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(inbox["alerts"][0]["id"], "shared");
+        assert_eq!(inbox["alerts"][0]["can_acknowledge"], false);
+        assert_eq!(inbox["alerts"][0]["can_retry_check"], true);
+        assert_eq!(inbox["can_mark_all"], false);
+        let scoped = alert_mark_read(State(st.clone()), slow_headers, Path("shared".into()))
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(scoped["ok"], true);
+        assert!(st.store.get_alert("shared").unwrap().read);
+        assert!(!st.store.get_alert("slow-100").unwrap().read);
+        st.store.mark_alert_read("shared", false).unwrap();
         // Keep this session and its team role fixed across Discord revocation.
         assert!(s.manages("999123"));
         put_session(&st, "alert-check", s.clone());
@@ -9250,6 +9316,10 @@ mod tests {
         authority.store(false, Ordering::SeqCst);
         assert_eq!(
             list().await.unwrap().0["alerts"][0]["can_acknowledge"],
+            false
+        );
+        assert_eq!(
+            list().await.unwrap().0["alerts"][0]["can_retry_check"],
             false
         );
         assert_eq!(one().await.unwrap_err().0, StatusCode::FORBIDDEN);
