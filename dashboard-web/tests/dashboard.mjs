@@ -342,7 +342,7 @@ try {
   const inlineTheme = `<script>${sourceTheme}</script>`;
   assert.ok((await readFile(resolve(root, "index.html"))).includes(inlineTheme), "inline theme differs from its source");
   const headScripts = await page.evaluate(() => [...document.head.querySelectorAll("script")].map(s => s.outerHTML));
-  const themeIndex = headScripts.indexOf(inlineTheme);
+  const themeIndex = headScripts.indexOf(inlineTheme.replace(/\r\n?/g, "\n"));
   assert.ok(themeIndex >= 0, "inline theme missing in the head");
   assert.equal(headScripts[themeIndex + 1], "<script>window.ModshieldTheme?.bootstrap();</script>");
   assert.deepEqual([...themeRequests], []);
