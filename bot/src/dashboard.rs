@@ -3111,6 +3111,8 @@ fn count_unread(
 // rows go to nobody. The same snapshot has the access of the account, so
 // nothing can end between the two decisions. Without a snapshot there is no
 // answer at all.
+// `/api/me` can store a new server list for the same session meanwhile. The
+// stored one counts, not that of `session`.
 fn readable_alert_scopes(
     st: &AppState,
     headers: &HeaderMap,
@@ -3121,23 +3123,26 @@ fn readable_alert_scopes(
 ) -> Result<(Vec<String>, bool), (StatusCode, Json<Value>)> {
     let key = session_store_key(&cookie_value(headers, "session").unwrap_or_default());
     let actor = session.impersonator_id.as_deref();
-    let (account, team) = st
+    let (account, team, row) = st
         .store
         .alert_session_snapshot(&key, &session.account_id, actor, |a| {
             account_is_operator(st, a)
         })
         .map_err(|e| deny(StatusCode::INTERNAL_SERVER_ERROR, &e))?
         .ok_or_else(|| deny(StatusCode::UNAUTHORIZED, "not logged in"))?;
+    // The store has just accepted this row, so only a damaged one fails here.
+    let stored: Session =
+        serde_json::from_str(&row).map_err(|_| deny(StatusCode::UNAUTHORIZED, "not logged in"))?;
     let access = (Some(account), team);
     Ok(alert_scopes_with(
-        st, session, access, scopes, selected, verified,
+        st, &stored, access, scopes, selected, verified,
     ))
 }
 
 // A scope lost since the refresh shows nothing, not even ordinary alerts.
-// `account` and `team`, all servers of its teams, come from one snapshot, so
-// ordinary alerts and warnings follow the same roles. Reading a role twice
-// could hide a warning and still call the answer complete.
+// `session`, `account` and `team`, all servers of its teams, come from one
+// snapshot, so ordinary alerts and warnings follow the same roles. Reading a
+// role twice could hide a warning and still call the answer complete.
 // A server known from the session alone shows nothing either once Discord has
 // refused every linked user. Until then its check is open: its ordinary alerts
 // are visible, and the answer says that it is incomplete.
@@ -3187,6 +3192,8 @@ fn alert_scopes_with(
             }
         }
         verified.readable = Some(readable);
+        // Nothing is left to check on a server that left the list.
+        verified.pending.retain(|guild| session.manages(guild));
     }
     (scopes, open)
 }
@@ -3764,10 +3771,9 @@ async fn alert_mark_read(
     let s = require_session(&st, &headers)?;
     // The check depends on the request and the session alone. Looking up the
     // alert first would tell from the delay whether a hidden one exists.
-    let selected = q
-        .get("scope")
-        .map(String::as_str)
-        .filter(|scope| scope.starts_with("guild:") && takes_ticket_alerts(&q));
+    let tickets = takes_ticket_alerts(&q);
+    let sent = q.get("scope").map(String::as_str);
+    let selected = sent.filter(|scope| scope.starts_with("guild:") && tickets);
     let (current, verified) = if selected.is_some() {
         let (current, _, verified) =
             verify_and_refresh(&st, &headers, &s, selected, AlertQuery::Scoped, None).await?;
@@ -3775,10 +3781,11 @@ async fn alert_mark_read(
     } else {
         (s, AlertAuthority::default())
     };
-    // Dashboards from before this marker take ticket warnings too, but may leave
-    // out the scope of an ordinary alert.
-    let exact = takes_ticket_alerts(&q) && q.get("ack_scope").is_some_and(|v| v == "1");
-    ack_one_alert(&st, &headers, &current, &id, selected, exact, &verified)
+    // With this marker every client names the scope of a server alert. Dashboards
+    // from before it that take ticket warnings may leave it out for an ordinary
+    // alert, but a scope they do send must match, even an empty one.
+    let exact = q.get("ack_scope").is_some_and(|v| v == "1") || (tickets && sent.is_some());
+    ack_one_alert(&st, &headers, &current, &id, sent, exact, &verified)
 }
 
 // What a session may acknowledge. Comes from the state its write transaction
@@ -3883,15 +3890,16 @@ fn ack_refused(e: AckError) -> (StatusCode, Json<Value>) {
     deny(status, error)
 }
 
-// The end of `alert_mark_read`, with nothing left to wait for. `selected` is the
-// server scope that was checked. A ticket warning is found only through it, with
-// `exact` every other alert of a server as well.
+// The end of `alert_mark_read`, with nothing left to wait for. `sent` is the scope
+// in the request. A ticket warning is found only through its own scope, and only
+// if `verified` comes from a client that takes them. With `exact` every other
+// alert of a server needs its own scope as well.
 fn ack_one_alert(
     st: &AppState,
     headers: &HeaderMap,
     session: &Session,
     id: &str,
-    selected: Option<&str>,
+    sent: Option<&str>,
     exact: bool,
     verified: &AlertAuthority,
 ) -> ApiResult {
@@ -3906,7 +3914,7 @@ fn ack_one_alert(
             |access, alert| {
                 let scope = alert.scope.as_str();
                 let exact = exact || alert.kind == "ticket_category_unconfirmed";
-                if exact && scope.starts_with("guild:") && selected != Some(scope) {
+                if exact && scope.starts_with("guild:") && sent != Some(scope) {
                     return Err(AckError::NotFound);
                 }
                 ack_rights(st, access, verified)?.check(alert)
@@ -3941,20 +3949,44 @@ fn ack_all_alerts(
     verified: &AlertAuthority,
 ) -> ApiResult {
     let token = cookie_value(headers, "session").unwrap_or_default();
+    let key = session_store_key(&token);
+    let selection = st
+        .store
+        .select_unread(&key, &session.account_id, |access| {
+            Ok(ack_rights(st, access, verified)?.scopes)
+        })
+        .map_err(ack_refused)?;
+    ack_selected_alerts(st, &key, session, &selection, verified)
+}
+
+// The writing half of `ack_all_alerts`. Access can change after the selection,
+// so the rights read with the write alone decide what is marked and what is open.
+fn ack_selected_alerts(
+    st: &AppState,
+    key: &str,
+    session: &Session,
+    selection: &crate::store::AckSelection,
+    verified: &AlertAuthority,
+) -> ApiResult {
     let (n, rights) = st
         .store
         .acknowledge_alerts(
-            &session_store_key(&token),
+            selection,
+            key,
             &session.account_id,
             session.impersonator_id.as_deref(),
             |account| account_is_operator(st, account),
-            |access| ack_rights(st, access, verified),
-            |rights: &AckRights, alert| rights.check(alert).is_ok(),
+            |access, due| {
+                let rights = ack_rights(st, access, verified)?;
+                due.retain(|alert| rights.check(alert).is_ok());
+                Ok(rights)
+            },
         )
         .map_err(ack_refused)?;
     // This says only whether eligible servers could be verified, even
     // when no warning exists. Return the number actually acknowledged.
-    let incomplete = !rights.open.is_empty();
+    // A scope added since the selection wasn't searched, so it is open as well.
+    let incomplete = !rights.open.is_empty() || !rights.scopes.is_subset(&selection.scopes);
     Ok(Json(
         json!({ "ok": !incomplete, "marked": n, "incomplete": incomplete }),
     ))
@@ -11236,6 +11268,9 @@ mod tests {
         let count = unread_count(&st, &ticket_client(&[])).await;
         assert_eq!(count["unread"], 3);
         reads.lock().unwrap().clear();
+        for guild in ["101", "200"] {
+            push_warning(&st, &format!("w{guild}"), guild, 1);
+        }
 
         let unfit: [&[(&str, &str)]; 7] = [
             &[],
@@ -11247,20 +11282,35 @@ mod tests {
             // The account has access there, but no alert is from that server.
             &[("scope", "guild:100")],
         ];
+        // `ack_scope` promises the scope on its own. Without both ticket markers
+        // it gives no access to warnings, and Discord isn't asked.
+        let marked: [&[(&str, &str)]; 3] = [
+            &[("ack_scope", "1")],
+            &[V2, ("ack_scope", "1")],
+            &[("ticket_alerts", "1"), ("ack_scope", "1")],
+        ];
         // The check of 101 and 100 is granted first, then left open.
         for (code, requests) in [(200, 2), (503, 1)] {
             status.store(code, Ordering::SeqCst);
             // Access alone isn't enough. The answer and the requests are those
             // of an unknown ID, whichever alert it is.
             for extra in unfit {
-                let query = ack_client(extra);
-                let missing = read_one_logged(&st, &reads, "missing", &query).await;
-                let (answer, _) = &missing;
-                assert_eq!(answer.0, StatusCode::NOT_FOUND, "{extra:?} {code}");
-                for id in ["h101", "h200", "h300", "htg:-5"] {
-                    let hidden = read_one_logged(&st, &reads, id, &query).await;
-                    assert_eq!(hidden, missing, "{id} {extra:?} {code}");
-                    assert!(!is_read(&st, id), "{id} {extra:?} {code}");
+                let mut queries = vec![ack_client(extra)];
+                queries.extend(marked.map(|client| [client, extra].concat()));
+                // A tab opened before `ack_scope` existed may leave the scope
+                // out, but one that it sends has to match.
+                if extra.iter().any(|(key, _)| *key == "scope") {
+                    queries.push(ticket_client(extra));
+                }
+                for query in queries {
+                    let missing = read_one_logged(&st, &reads, "missing", &query).await;
+                    let (answer, _) = &missing;
+                    assert_eq!(answer.0, StatusCode::NOT_FOUND, "{query:?} {code}");
+                    for id in ["h101", "h200", "h300", "htg:-5", "w101", "w200"] {
+                        let hidden = read_one_logged(&st, &reads, id, &query).await;
+                        assert_eq!(hidden, missing, "{id} {query:?} {code}");
+                        assert!(!is_read(&st, id), "{id} {query:?} {code}");
+                    }
                 }
             }
 
@@ -11269,7 +11319,12 @@ mod tests {
             for (guild, requests) in [("101", requests), ("200", 0), ("tg:-5", 0)] {
                 let (id, scope) = (format!("h{guild}"), format!("guild:{guild}"));
                 let exact = [("scope", scope.as_str())];
-                for query in [ack_client(&exact), ticket_client(&exact)] {
+                let mut queries = vec![
+                    (ack_client(&exact), requests),
+                    (ticket_client(&exact), requests),
+                ];
+                queries.extend(marked.map(|client| ([client, &exact].concat(), 0)));
+                for (query, requests) in queries {
                     let (answer, log) = read_one_logged(&st, &reads, &id, &query).await;
                     assert_eq!(answer.0, StatusCode::OK, "{query:?} {code}");
                     assert_eq!(log.len(), requests, "{query:?} {code} {log:?}");
@@ -11279,27 +11334,49 @@ mod tests {
             }
         }
 
-        // Only all three markers together promise the scope. Any other client,
-        // like a tab opened before `ack_scope` existed, acknowledges ordinary
-        // alerts without it, and Discord isn't asked. Foreign alerts and ticket
-        // warnings stay unknown to it, even if Discord would grant the server.
+        // Discord would grant 101, and the account now moderates 200. Without
+        // both ticket markers the warnings stay unknown even with their exact
+        // scope. With them the same scope releases them.
         status.store(200, Ordering::SeqCst);
-        push_warning(&st, "w101", "101", 1);
-        let old: [&[(&str, &str)]; 7] = [
+        let role = TeamRole::Moderator;
+        st.store.set_member_role("ops", "a", role).unwrap();
+        for guild in ["101", "200"] {
+            let (id, scope) = (format!("w{guild}"), format!("guild:{guild}"));
+            let exact = [("scope", scope.as_str())];
+            for client in marked {
+                let query = [client, &exact].concat();
+                let missing = read_one_logged(&st, &reads, "missing", &query).await;
+                let (answer, log) = &missing;
+                assert_eq!(answer.0, StatusCode::NOT_FOUND, "{query:?}");
+                assert!(log.is_empty(), "{query:?} {log:?}");
+                let hidden = read_one_logged(&st, &reads, &id, &query).await;
+                assert_eq!(hidden, missing, "{query:?}");
+                assert!(!is_read(&st, &id), "{query:?}");
+            }
+            let full = ack_client(&exact);
+            let (released, _) = read_one_logged(&st, &reads, &id, &full).await;
+            assert_eq!(released.0, StatusCode::OK, "{id}");
+            assert!(is_read(&st, &id), "{id}");
+            st.store.mark_alert_read(&id, false).unwrap();
+        }
+
+        // Without `ack_scope` a client may leave the scope out, like a tab opened
+        // before that marker existed. It acknowledges ordinary alerts, and
+        // Discord isn't asked. Foreign alerts and ticket warnings stay unknown
+        // to it, even if Discord would grant the server.
+        let old: [&[(&str, &str)]; 5] = [
             &[],
             &[V2],
             &[("ticket_alerts", "1")],
             &[V2, ("ticket_alerts", "1")],
-            &[V2, ("ack_scope", "1")],
-            &[("ticket_alerts", "1"), ("ack_scope", "1")],
-            // Without both older markers not even a wrong scope matters.
+            // A client that takes no ticket warnings may even send a wrong scope.
             &[V2, ("scope", "guild:100")],
         ];
         for client in old {
             let missing = read_one_logged(&st, &reads, "missing", client).await;
             let (answer, _) = &missing;
             assert_eq!(answer.0, StatusCode::NOT_FOUND, "{client:?}");
-            for id in ["w101", "h300"] {
+            for id in ["w101", "w200", "h300"] {
                 let hidden = read_one_logged(&st, &reads, id, client).await;
                 assert_eq!(hidden, missing, "{id} {client:?}");
                 assert!(!is_read(&st, id), "{id} {client:?}");
@@ -11313,16 +11390,31 @@ mod tests {
             }
         }
 
-        // A personal alert belongs to no server, so it needs no scope.
-        let mut personal = st.store.get_alert("h101").unwrap();
-        personal.id = "personal".into();
-        personal.scope = "account:a".into();
-        st.store.push_alert(&personal).unwrap();
-        for extra in unfit {
-            let (answer, _) = read_one(&st, "personal", &ack_client(extra)).await;
-            assert_eq!(answer, StatusCode::OK, "{extra:?}");
-            assert!(is_read(&st, "personal"), "{extra:?}");
-            st.store.mark_alert_read("personal", false).unwrap();
+        // Personal and operator alerts belong to no server, so no client needs a
+        // scope for them.
+        st.config = Arc::new(BotConfig {
+            owner_ids: vec!["73".into()],
+            ..Default::default()
+        });
+        for (id, scope) in [("personal", "account:a"), ("operator", "operator")] {
+            let mut alert = st.store.get_alert("h101").unwrap();
+            alert.id = id.into();
+            alert.scope = scope.into();
+            st.store.push_alert(&alert).unwrap();
+            for extra in unfit {
+                let queries = [
+                    extra.to_vec(),
+                    [marked[0], extra].concat(),
+                    ticket_client(extra),
+                    ack_client(extra),
+                ];
+                for query in queries {
+                    let (answer, _) = read_one(&st, id, &query).await;
+                    assert_eq!(answer, StatusCode::OK, "{id} {query:?}");
+                    assert!(is_read(&st, id), "{id} {query:?}");
+                    st.store.mark_alert_read(id, false).unwrap();
+                }
+            }
         }
         server.abort();
         drop(st);
@@ -11711,6 +11803,138 @@ mod tests {
         std::fs::remove_file(path).unwrap();
     }
 
+    /// What a bulk acknowledgement of session "own" selects now.
+    fn select_for_bulk(st: &AppState, verified: &AlertAuthority) -> crate::store::AckSelection {
+        let key = session_store_key("own");
+        let selected = st.store.select_unread(&key, "a", |access| {
+            let rights = ack_rights(st, access, verified)?;
+            Ok(rights.scopes)
+        });
+        selected.map_err(ack_refused).unwrap()
+    }
+
+    #[tokio::test]
+    async fn role_lost_after_the_selection_leaves_the_check_open_even_without_alerts() {
+        let (mut st, path) = test_dashboard_state();
+        seed_ops_team(&st, "100");
+        join_ops(&st.store, TeamRole::Moderator);
+        let lost = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ok = |_: &str| StatusCode::OK;
+        let server = start_alert_discord(&mut st, &["100"], &lost, ok).await;
+        let key = session_store_key("own");
+        // First nothing is unread, then a warning and an ordinary message.
+        for marked in [0, 1] {
+            if marked == 1 {
+                let role = TeamRole::Moderator;
+                st.store.set_member_role("ops", "a", role).unwrap();
+                push_warning(&st, "w100", "100", 1);
+                push_notice(&st, "n100", "100", 2);
+            }
+            let (session, verified) = refresh_for_bulk(&st).await;
+            let selection = select_for_bulk(&st, &verified);
+            let role = TeamRole::Viewer;
+            st.store.set_member_role("ops", "a", role).unwrap();
+            let bulk = ack_selected_alerts(&st, &key, &session, &selection, &verified);
+            let bulk = bulk.unwrap().0;
+            assert_eq!(bulk["ok"], false, "{marked}");
+            assert_eq!(bulk["incomplete"], true, "{marked}");
+            assert_eq!(bulk["marked"], marked);
+        }
+        assert!(is_read(&st, "n100") && !is_read(&st, "w100"));
+        server.abort();
+        drop(st);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn role_gained_after_the_selection_is_used_or_leaves_the_answer_open() {
+        let (mut st, path) = test_dashboard_state();
+        seed_ops_team(&st, "200");
+        let lost = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ok = |_: &str| StatusCode::OK;
+        // Server 200 comes from the team alone, 100 from the Discord list.
+        let server = start_alert_discord(&mut st, &["100"], &lost, ok).await;
+        push_notice(&st, "n200", "200", 1);
+        push_warning(&st, "w200", "200", 2);
+        let key = session_store_key("own");
+
+        // Server 200 is new since the selection, so nothing there was selected.
+        let (session, verified) = refresh_for_bulk(&st).await;
+        let selection = select_for_bulk(&st, &verified);
+        join_ops(&st.store, TeamRole::Viewer);
+        let bulk = ack_selected_alerts(&st, &key, &session, &selection, &verified);
+        let bulk = bulk.unwrap().0;
+        assert_eq!(bulk["ok"], false);
+        assert_eq!(bulk["incomplete"], true);
+        assert_eq!(bulk["marked"], 0);
+        assert!(!is_read(&st, "n200") && !is_read(&st, "w200"));
+
+        // The next request completes it. A viewer may not acknowledge the warning.
+        let bulk = read_all(&st, &ticket_client(&[])).await;
+        assert_eq!(bulk["incomplete"], false);
+        assert_eq!(bulk["marked"], 1);
+        assert!(is_read(&st, "n200") && !is_read(&st, "w200"));
+
+        // The warning was selected for the viewer. The moderator role allows it.
+        let (session, verified) = refresh_for_bulk(&st).await;
+        let selection = select_for_bulk(&st, &verified);
+        let role = TeamRole::Moderator;
+        st.store.set_member_role("ops", "a", role).unwrap();
+        let bulk = ack_selected_alerts(&st, &key, &session, &selection, &verified);
+        let bulk = bulk.unwrap().0;
+        assert_eq!(bulk["incomplete"], false);
+        assert_eq!(bulk["marked"], 1);
+        assert!(is_read(&st, "w200"));
+        server.abort();
+        drop(st);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn bulk_writes_only_selected_rows_and_only_as_they_are_now() {
+        let (mut st, path) = test_dashboard_state();
+        let lost = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ok = |_: &str| StatusCode::OK;
+        let server = start_alert_discord(&mut st, &["100", "101"], &lost, ok).await;
+        for (id, time) in [("kept", 1), ("moved", 2), ("done", 3)] {
+            push_notice(&st, id, "100", time);
+        }
+        let key = session_store_key("own");
+        let (session, verified) = refresh_for_bulk(&st).await;
+        let selection = select_for_bulk(&st, &verified);
+
+        // All three rows change before the write, and another one arrives.
+        let mut kept = st.store.get_alert("kept").unwrap();
+        kept.body = "newer".into();
+        st.store.push_alert(&kept).unwrap();
+        push_notice(&st, "moved", "101", 2);
+        st.store.mark_alert_read("done", true).unwrap();
+        push_notice(&st, "late", "100", 4);
+        let bulk = ack_selected_alerts(&st, &key, &session, &selection, &verified);
+        let bulk = bulk.unwrap().0;
+        assert_eq!(bulk["marked"], 1);
+        assert_eq!(bulk["incomplete"], false);
+        let kept = st.store.get_alert("kept").unwrap();
+        assert!(kept.read);
+        assert_eq!(kept.body, "newer");
+        let moved = st.store.get_alert("moved").unwrap();
+        assert!(!moved.read);
+        assert_eq!(moved.scope, "guild:101");
+        assert!(!is_read(&st, "late"));
+
+        // A session that ends after the selection writes nothing.
+        let selection = select_for_bulk(&st, &verified);
+        let mut ended = session.clone();
+        ended.expires_unix = 0;
+        put_session(&st, "own", ended);
+        let bulk = ack_selected_alerts(&st, &key, &session, &selection, &verified);
+        assert_eq!(bulk.unwrap_err().0, StatusCode::UNAUTHORIZED);
+        assert!(!is_read(&st, "moved") && !is_read(&st, "late"));
+        server.abort();
+        drop(st);
+        std::fs::remove_file(path).unwrap();
+    }
+
     #[tokio::test]
     async fn list_and_count_give_nothing_once_the_session_or_its_delegation_ended() {
         // List and count, for an old client and for one that takes warnings.
@@ -11771,6 +11995,77 @@ mod tests {
         st.store.delete_config_blob(&key).unwrap();
         assert!(require_session(&st, &headers).is_ok());
         assert_eq!(statuses(&st).await, [StatusCode::UNAUTHORIZED; 4]);
+        server.abort();
+        drop(st);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn list_and_count_follow_the_servers_stored_after_the_rows_were_loaded() {
+        use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+        // What a request of session "own" has before it loads its rows.
+        async fn refresh(
+            st: &AppState,
+            tickets: bool,
+            query: AlertQuery,
+        ) -> (Session, Vec<String>, AlertAuthority) {
+            let headers = own_headers();
+            let session = require_session(st, &headers).unwrap();
+            if !tickets {
+                let scopes = alert_scopes_for_session(st, &session);
+                return (session, scopes, AlertAuthority::default());
+            }
+            let refreshed = verify_and_refresh(st, &headers, &session, None, query, None).await;
+            refreshed.unwrap()
+        }
+        let (mut st, path) = test_dashboard_state();
+        let status = Arc::new(AtomicU16::new(200));
+        let current = status.clone();
+        let respond = move |path: &str| {
+            if path.starts_with("/guilds/101") {
+                StatusCode::from_u16(current.load(Ordering::SeqCst)).unwrap()
+            } else {
+                StatusCode::OK
+            }
+        };
+        let lost = Arc::new(AtomicBool::new(false));
+        let server = start_alert_discord(&mut st, &["100", "101"], &lost, respond).await;
+        for guild in ["100", "101"] {
+            push_notice(&st, &format!("n{guild}"), guild, 2);
+            push_warning(&st, &format!("w{guild}"), guild, 1);
+        }
+        // No team has server 101. Only the list `/api/me` stores shows it.
+        let headers = own_headers();
+        let both = require_session(&st, &headers).unwrap();
+        let mut one = both.clone();
+        one.guilds.retain(|g| g.id != "101");
+
+        for (tickets, code, before, after, unread, open) in [
+            (false, 200, &both, &one, 1, false),
+            // Neither Discord's grant nor an open check keeps 101 in the answer.
+            (true, 200, &both, &one, 2, false),
+            (true, 503, &both, &one, 2, false),
+            // The rows of an added server aren't loaded, so the answer is open.
+            (true, 200, &one, &both, 2, true),
+        ] {
+            let case = format!("{tickets} {code} {open}");
+            status.store(code, Ordering::SeqCst);
+            put_session(&st, "own", before.clone());
+            let (session, scopes, mut checks) = refresh(&st, tickets, AlertQuery::Inbox).await;
+            assert_eq!(checks.pending.contains("101"), code == 503, "{case}");
+            let (counting, counted, count_checks) = refresh(&st, tickets, AlertQuery::Count).await;
+            let rows = st.store.scoped_unread(&counted);
+            assert_eq!(rows.len(), 2 * before.guilds.len(), "{case}");
+
+            // Both decide after the same session got its new list.
+            put_session(&st, "own", after.clone());
+            let list = readable_alert_scopes(&st, &headers, &session, &scopes, None, &mut checks);
+            let (listed, missing) = list.unwrap();
+            assert_eq!(listed, ["account:a", "guild:100"], "{case}");
+            assert_eq!(missing || !checks.pending.is_empty(), open, "{case}");
+            let count = count_unread(&st, &headers, &counting, &counted, rows, count_checks);
+            assert_eq!(count.unwrap(), (unread, open), "{case}");
+        }
         server.abort();
         drop(st);
         std::fs::remove_file(path).unwrap();

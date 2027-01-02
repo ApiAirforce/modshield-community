@@ -182,13 +182,21 @@ fn move_ticket_alerts_in(w: &redb::WriteTransaction) -> Result<(), String> {
     Ok(())
 }
 
-/// What an acknowledgement decides on, read in the transaction that writes it.
+/// What an acknowledgement decides on, read in the transaction that writes it. A
+/// selection before that has its own, older copy.
 pub(crate) struct AlertAccess {
     pub(crate) account: Option<Account>,
     /// The raw ids of all servers its teams show the account, with its role there.
     pub(crate) roles: std::collections::HashMap<String, TeamRole>,
     /// The session row. Its content belongs to the dashboard.
     pub(crate) session: String,
+}
+
+/// The alerts [`RedbStore::select_unread`] found, and the scopes it searched.
+pub(crate) struct AckSelection {
+    pub(crate) scopes: std::collections::HashSet<String>,
+    /// The id and scope of each alert. Its row is read again before it is written.
+    alerts: Vec<(String, String)>,
 }
 
 /// Why an alert was not acknowledged. Nothing was written in any of these cases.
@@ -3951,14 +3959,15 @@ impl RedbStore {
     }
 
     /// [`Self::alert_access_in`] for a request of the session at `key`, or `None`
-    /// if [`Self::alert_session_in`] refuses it in the same transaction.
+    /// if [`Self::alert_session_in`] refuses it in the same transaction. The last
+    /// part is the session row it has accepted, with the servers stored in it.
     pub fn alert_session_snapshot(
         &self,
         key: &str,
         account_id: &str,
         actor: Option<&str>,
         is_operator: impl Fn(&Account) -> bool,
-    ) -> Result<Option<(Account, std::collections::HashSet<String>)>, String> {
+    ) -> Result<Option<(Account, std::collections::HashSet<String>, String)>, String> {
         let r = self.db.begin_read().map_err(|e| e.to_string())?;
         let cfg = r.open_table(CONFIG).map_err(|e| e.to_string())?;
         let accounts = r.open_table(ACCOUNTS).map_err(|e| e.to_string())?;
@@ -3974,8 +3983,12 @@ impl RedbStore {
         )? {
             return Ok(None);
         }
+        let row = cfg.get(key).map_err(|e| e.to_string())?;
+        let session = row.map(|v| v.value().to_string());
         let (account, guilds) = Self::alert_access_in(&r, account_id)?;
-        Ok(account.map(|account| (account, guilds)))
+        Ok(account
+            .zip(session)
+            .map(|(account, session)| (account, guilds, session)))
     }
 
     /// Whether the session at `key` is live, belongs to `expected` and was opened
@@ -4163,37 +4176,67 @@ impl RedbStore {
         self.commit_checked(w).map_err(AckError::Store)
     }
 
-    /// [`Self::acknowledge_alert`] for every unread alert that is `allowed`. The
-    /// `rights` are worked out once, before the first alert is read. Returns the
-    /// number of alerts marked and those rights.
+    /// Select the unread alerts for [`Self::acknowledge_alerts`]. `scopes` names
+    /// those to search. The search reads every alert, so it must not hold up the
+    /// only writer. It allows nothing: the session, the rights and the alerts are
+    /// all checked again in the transaction that writes.
+    pub(crate) fn select_unread(
+        &self,
+        key: &str,
+        account_id: &str,
+        scopes: impl FnOnce(&AlertAccess) -> Result<std::collections::HashSet<String>, AckError>,
+    ) -> Result<AckSelection, AckError> {
+        let r = self.db.begin_read().map_err(|e| e.to_string())?;
+        let cfg = r.open_table(CONFIG).map_err(|e| e.to_string())?;
+        let teams = r.open_table(TEAMS).map_err(|e| e.to_string())?;
+        let members = r.open_table(TEAM_MEMBERS).map_err(|e| e.to_string())?;
+        let accounts = r.open_table(ACCOUNTS).map_err(|e| e.to_string())?;
+        let access = Self::access_rows_in(&cfg, &teams, &members, &accounts, key, account_id)?;
+        let scopes = scopes(&access)?;
+        let mut alerts = Vec::new();
+        for table in [ALERTS, TICKET_ALERTS] {
+            let rows = r.open_table(table).map_err(|e| e.to_string())?;
+            for row in rows.iter().map_err(|e| e.to_string())? {
+                let (_, raw) = row.map_err(|e| e.to_string())?;
+                // No list shows a row this version can't read.
+                let Ok(alert) = serde_json::from_str::<Alert>(raw.value()) else {
+                    continue;
+                };
+                if !alert.read && scopes.contains(&alert.scope) {
+                    alerts.push((alert.id, alert.scope));
+                }
+            }
+        }
+        Ok(AckSelection { scopes, alerts })
+    }
+
+    /// [`Self::acknowledge_alert`] for an earlier selection. Only its alerts are
+    /// read, and only those still unread in the scope they were selected in go to
+    /// `decide`, which drops what the session may not acknowledge now. It also
+    /// runs for an empty selection. Returns the number of alerts marked and the
+    /// result of `decide`.
     pub(crate) fn acknowledge_alerts<R>(
         &self,
+        selection: &AckSelection,
         key: &str,
         account_id: &str,
         actor: Option<&str>,
         is_operator: impl Fn(&Account) -> bool,
-        rights: impl FnOnce(&AlertAccess) -> Result<R, AckError>,
-        allowed: impl Fn(&R, &Alert) -> bool,
+        decide: impl FnOnce(&AlertAccess, &mut Vec<Alert>) -> Result<R, AckError>,
     ) -> Result<(usize, R), AckError> {
         let w = self.db.begin_write().map_err(|e| e.to_string())?;
         let marked = {
             let mut cfg = w.open_table(CONFIG).map_err(|e| e.to_string())?;
             let access = Self::ack_access_in(&w, &cfg, key, account_id, actor, is_operator)?;
-            let rights = rights(&access)?;
             let mut due: Vec<Alert> = Vec::new();
             for table in [ALERTS, TICKET_ALERTS] {
                 let rows = w.open_table(table).map_err(|e| e.to_string())?;
-                for row in rows.iter().map_err(|e| e.to_string())? {
-                    let (_, raw) = row.map_err(|e| e.to_string())?;
-                    // No list shows a row this version can't read.
-                    let Ok(alert) = serde_json::from_str::<Alert>(raw.value()) else {
-                        continue;
-                    };
-                    if !alert.read && allowed(&rights, &alert) {
-                        due.push(alert);
-                    }
+                for (id, scope) in &selection.alerts {
+                    let row: Option<Alert> = Self::json_row_in(&rows, id)?;
+                    due.extend(row.filter(|a| !a.read && a.scope == *scope));
                 }
             }
+            let rights = decide(&access, &mut due)?;
             for alert in &mut due {
                 alert.read = true;
                 put_alert_in(&w, &mut cfg, alert)?;
@@ -4229,12 +4272,24 @@ impl RedbStore {
         if !live {
             return Err(AckError::SessionGone);
         }
+        Self::access_rows_in(cfg, &teams, &members, &accounts, key, account_id)
+    }
+
+    /// The rows behind [`AlertAccess`], from the tables of one transaction. This
+    /// doesn't check the session.
+    fn access_rows_in(
+        cfg: &impl ReadableTable<&'static str, &'static str>,
+        teams: &impl ReadableTable<&'static str, &'static str>,
+        members: &impl ReadableTable<&'static str, &'static str>,
+        accounts: &impl ReadableTable<&'static str, &'static str>,
+        key: &str,
+        account_id: &str,
+    ) -> Result<AlertAccess, AckError> {
         let row = cfg.get(key).map_err(|e| e.to_string())?;
         let session = row
             .map(|v| v.value().to_string())
             .ok_or(AckError::SessionGone)?;
-        let (account, roles) =
-            Self::account_roles_in(cfg, &teams, &members, &accounts, account_id)?;
+        let (account, roles) = Self::account_roles_in(cfg, teams, members, accounts, account_id)?;
         Ok(AlertAccess {
             account,
             roles,
@@ -5755,9 +5810,10 @@ mod tests {
         // row of another one.
         own_until(now + 300);
         let own = s.alert_session_snapshot(key, "admin", None, |_| false);
-        let (account, guilds) = own.unwrap().unwrap();
+        let (account, guilds, row) = own.unwrap().unwrap();
         assert_eq!(account.id, "admin");
         assert!(guilds.contains(&claim.guild));
+        assert_eq!(s.get_config_blob(key), Some(row));
         assert!(!live(owner, |_| false));
         let other = s.alert_session_snapshot(key, "heir", None, |_| false);
         assert!(other.unwrap().is_none());
