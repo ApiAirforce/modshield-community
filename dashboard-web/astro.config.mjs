@@ -1,5 +1,3 @@
-import { createHash } from "node:crypto";
-import { readFile, writeFile } from "node:fs/promises";
 import { defineConfig } from "astro/config";
 import svelte from "@astrojs/svelte";
 import tailwind from "@tailwindcss/vite";
@@ -20,22 +18,9 @@ function dashboardRoutes(server) {
   });
 }
 
-// The bot answers /theme.js with its own copy, which can be older than this build. The page loads
-// this file instead, so both always come from the same dist. index.astro builds the same name.
-const themeAsset = {
-  name: "theme-asset",
-  hooks: {
-    "astro:build:done": async ({ dir }) => {
-      const theme = await readFile("public/theme.js");
-      const hash = createHash("sha256").update(theme).digest("hex").slice(0, 16);
-      await writeFile(new URL(`assets/theme-${hash}.js`, dir), theme);
-    },
-  },
-};
-
 export default defineConfig({
   output: "static",
-  integrations: [svelte(), themeAsset],
+  integrations: [svelte()],
   server: { port: 5173 },
   build: { assets: "assets" },
   vite: {

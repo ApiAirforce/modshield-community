@@ -1,7 +1,6 @@
 // Test the production bundle without an account, a running bot or a Discord connection.
 // Every request is intercepted, including the first HTML navigation.
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { gzipSync } from "node:zlib";
 import { extname, resolve, sep } from "node:path";
@@ -334,23 +333,24 @@ try {
   await page.goto(origin+"/");
   await heading("Servers");
   assert.ok(![...assets.keys()].some(s => /AdminPage|ServerPage|GuildAnalytics/.test(s)));
-  console.log("Home gzip bytes including theme", [...assets.values()].reduce((a,b)=>a+b,0));
-
-  // The theme is an unchanged copy of public/theme.js, named after its content. The plain script
-  // tag blocks until it is loaded, right before the inline script that applies the theme.
+  // The theme is part of the HTML, so it is added to the requested scripts.
   const sourceTheme = await readFile("public/theme.js");
-  const themeUrl = `/assets/theme-${createHash("sha256").update(sourceTheme).digest("hex").slice(0, 16)}.js`;
-  assert.ok(sourceTheme.equals(await readFile(resolve(root, "." + themeUrl))), "theme asset differs from its source");
-  assert.deepEqual(await page.evaluate(() => {
-    const script = document.querySelector('script[src*="theme"]');
-    return [script?.outerHTML, script?.nextElementSibling?.outerHTML];
-  }), [`<script src="${themeUrl}"></script>`, "<script>window.ModshieldTheme?.bootstrap();</script>"]);
-  assert.deepEqual([...themeRequests], [themeUrl]);
-  // The page uses the palette of the loaded script.
+  console.log("Home gzip bytes including theme", [...assets.values()].reduce((a,b)=>a+b,gzipSync(sourceTheme).length));
+
+  // The page contains public/theme.js byte for byte, in a plain inline script right before the one
+  // that applies the theme. The browser must see the same script, not one that ends early.
+  const inlineTheme = `<script>${sourceTheme}</script>`;
+  assert.ok((await readFile(resolve(root, "index.html"))).includes(inlineTheme), "inline theme differs from its source");
+  const headScripts = await page.evaluate(() => [...document.head.querySelectorAll("script")].map(s => s.outerHTML));
+  const themeIndex = headScripts.indexOf(inlineTheme);
+  assert.ok(themeIndex >= 0, "inline theme missing in the head");
+  assert.equal(headScripts[themeIndex + 1], "<script>window.ModshieldTheme?.bootstrap();</script>");
+  assert.deepEqual([...themeRequests], []);
+  // The page uses the palette of the inline script.
   const [appliedBg, themeBg] = await page.evaluate(() => [
     document.documentElement.style.getPropertyValue("--bg"), window.ModshieldTheme?.resolve().colors.bg,
   ]);
-  assert.ok(themeBg, "theme script not loaded");
+  assert.ok(themeBg, "theme script did not run");
   assert.equal(appliedBg, themeBg);
 
   await page.getByLabel("Tickets for Design community").click();

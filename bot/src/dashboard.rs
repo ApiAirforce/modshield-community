@@ -9885,23 +9885,17 @@ mod tests {
                 "{path}"
             );
         }
-        // The name carries the hash of public/theme.js: one URL, always the same bytes.
-        let theme = std::fs::read(dist.join("../public/theme.js")).unwrap();
-        let hash: String = Sha256::digest(&theme)[..8]
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        let theme_path = format!("/assets/theme-{hash}.js");
-        // Without async, defer or type it has run before bootstrap() is called.
-        let script = index.find(&format!("<script src=\"{theme_path}\">"));
-        let bootstrap = index.find("ModshieldTheme?.bootstrap()");
-        assert!(script.is_some() && script < bootstrap, "{theme_path}");
-        assert!(!index.contains("\"/theme.js"), "old theme URL");
-        assert_eq!(
-            &get_file(&theme_path, "javascript").await[..],
-            &theme[..],
-            "{theme_path}"
-        );
+        // The page carries public/theme.js itself, right before the bootstrap() call.
+        let theme = std::fs::read_to_string(dist.join("../public/theme.js")).unwrap();
+        assert!(!theme.contains("</script"), "would end its own tag");
+        let (_, rest) = index
+            .split_once(&format!("<script>{theme}</script>"))
+            .expect("public/theme.js isn't inline");
+        let bootstrap = "<script>window.ModshieldTheme?.bootstrap();</script>";
+        assert!(rest.trim_start().starts_with(bootstrap), "wrong order");
+        for url in ["/theme.js", "/assets/theme-"] {
+            assert!(!index.contains(url), "{url}");
+        }
         let mut styles = 0;
         let mut modules = 0;
         // Include Astro's component-url and renderer-url as well as href and src.
@@ -9910,7 +9904,7 @@ mod tests {
             .filter(|v| v.starts_with('/') && !v.starts_with("//"))
         {
             let mime = if path.ends_with(".js") {
-                if path.starts_with("/assets/") && path != theme_path {
+                if path.starts_with("/assets/") {
                     modules += 1;
                 }
                 "javascript"
