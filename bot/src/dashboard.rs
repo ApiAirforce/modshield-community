@@ -9885,6 +9885,23 @@ mod tests {
                 "{path}"
             );
         }
+        // The name carries the hash of public/theme.js: one URL, always the same bytes.
+        let theme = std::fs::read(dist.join("../public/theme.js")).unwrap();
+        let hash: String = Sha256::digest(&theme)[..8]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let theme_path = format!("/assets/theme-{hash}.js");
+        // Without async, defer or type it has run before bootstrap() is called.
+        let script = index.find(&format!("<script src=\"{theme_path}\">"));
+        let bootstrap = index.find("ModshieldTheme?.bootstrap()");
+        assert!(script.is_some() && script < bootstrap, "{theme_path}");
+        assert!(!index.contains("\"/theme.js"), "old theme URL");
+        assert_eq!(
+            &get_file(&theme_path, "javascript").await[..],
+            &theme[..],
+            "{theme_path}"
+        );
         let mut styles = 0;
         let mut modules = 0;
         // Include Astro's component-url and renderer-url as well as href and src.
@@ -9893,7 +9910,7 @@ mod tests {
             .filter(|v| v.starts_with('/') && !v.starts_with("//"))
         {
             let mime = if path.ends_with(".js") {
-                if path.starts_with("/assets/") {
+                if path.starts_with("/assets/") && path != theme_path {
                     modules += 1;
                 }
                 "javascript"
