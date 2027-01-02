@@ -157,8 +157,9 @@
     loading = true;
     err = null;
     const params = new URLSearchParams(optIn);
-    // The server confirms a protected warning only for its exact scope. Other alerts need none.
-    if (alert?.kind === "ticket_category_unconfirmed") params.set("scope", alert.scope);
+    // The API confirms an alert of a guild only for its exact scope, whatever its kind. Personal
+    // and operator alerts need none.
+    if (alert?.scope.startsWith("guild:")) params.set("scope", alert.scope);
     if (!alert && verificationStart !== undefined) params.set("start", String(verificationStart));
     const path = alert
       ? `/api/alerts/${encodeURIComponent(alert.id)}/read`

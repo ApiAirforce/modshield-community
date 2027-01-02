@@ -75,7 +75,7 @@ const protectedAlert = {
   id:"ticket", title:"Check ticket placement", scope:"guild:123",
   kind:"ticket_category_unconfirmed", can_acknowledge:true, severity:"warn", created_unix:1, read:false,
 };
-const ordinaryAlert = {...protectedAlert, id:"notice", title:"Notice", kind:"notice"};
+const ordinaryAlert = {...protectedAlert, id:"notice", title:"Notice", kind:"health_low"};
 async function respond(route) {
   const request = route.request();
   const url = new URL(request.url());
@@ -198,6 +198,9 @@ async function respond(route) {
   }
   if (path === "/api/alerts") return send({alerts:[protectedAlert, ordinaryAlert], verification_version:1, verification_pending:false, verification_start:3, can_mark_all:olderUnread || !ordinaryAlert.read || protectedAlert.can_acknowledge});
   if (path === "/api/alerts/notice/read" && request.method() === "POST") {
+    // An ordinary server alert needs its exact scope like a warning. An account alert needs none.
+    const {scope} = ordinaryAlert;
+    if (scope.startsWith("guild:") && url.searchParams.get("scope") !== scope) return send({error:"Alert not found"}, 404);
     ordinaryAlert.read = true;
     return send({ok:true});
   }
@@ -775,10 +778,24 @@ try {
   await dashboardNav.getByRole("link",{name:/^Alerts\s*2$/}).waitFor();
   await alertsDescription("");
 
-  // An ordinary alert is confirmed without a scope. The other parameters stay.
-  await pending.click();
+  // Clicks Mark read on the alert with this text and returns every confirmation sent for it.
+  const confirmAlert = async text => {
+    const first = alertPosts.length;
+    await Promise.all([
+      page.waitForResponse(r => new URL(r.url()).pathname === "/api/alerts/notice/read"),
+      page.getByRole("listitem").filter({hasText:text}).getByRole("button",{name:"Mark read",exact:true}).click(),
+    ]);
+    return alertPosts.slice(first);
+  };
+  // An ordinary server alert is confirmed with its own scope, just like a ticket warning.
+  const noticeRead = {path:"/api/alerts/notice/read", ...alertOptIn};
+  assert.deepEqual(await confirmAlert("health_low"), [{...noticeRead, scope:"guild:123"}]);
   await pending.waitFor({state:"detached"});
-  assert.deepEqual(alertPosts.at(-1), {path:"/api/alerts/notice/read", ...alertOptIn});
+  // An account alert belongs to no server and is confirmed without a scope.
+  Object.assign(ordinaryAlert, {title:"Account notice", kind:"notice", scope:"account:1", read:false});
+  await refreshAlerts.click();
+  assert.deepEqual(await confirmAlert("account:1"), [noticeRead]);
+  await pending.waitFor({state:"detached"});
   await nav("Servers");
   await heading("Servers");
   await width("servers");

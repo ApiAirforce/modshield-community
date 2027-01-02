@@ -3751,7 +3751,12 @@ async fn alert_mark_read(
     // The read flag is shared. After a refusal not even an ordinary alert of
     // that server is found. Only the sent scope was checked, so what is open
     // elsewhere doesn't matter here.
-    let (scopes, _) = current_alert_scopes(&st, &current, &scopes, None, &mut verified)?;
+    let (mut scopes, _) = current_alert_scopes(&st, &current, &scopes, None, &mut verified)?;
+    // A client that takes ticket warnings names the scope of every alert. No
+    // other server was checked, so even its ordinary alerts stay unknown.
+    if takes_ticket_alerts(&q) {
+        scopes.retain(|scope| !scope.starts_with("guild:") || selected == Some(scope.as_str()));
+    }
     // The one scope whose ticket warnings are visible to this request.
     let ticket_scope = selected.filter(|scope| {
         scope
@@ -11044,6 +11049,106 @@ mod tests {
         assert_eq!(answer.0, StatusCode::OK);
         assert!(log.is_empty(), "{log:?}");
         assert!(is_read(&st, "personal"));
+        server.abort();
+        drop(st);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn ordinary_server_alert_needs_its_exact_scope_from_a_ticket_client() {
+        use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+        let (mut st, path) = test_dashboard_state();
+        seed_ops_team(&st, "200");
+        join_ops(&st.store, TeamRole::Viewer);
+        let status = Arc::new(AtomicU16::new(200));
+        let reads = Arc::new(Mutex::new(Vec::<String>::new()));
+        let (current, seen) = (status.clone(), reads.clone());
+        let respond = move |path: &str| {
+            seen.lock().unwrap().push(path.to_string());
+            StatusCode::from_u16(current.load(Ordering::SeqCst)).unwrap()
+        };
+        let lost = Arc::new(AtomicBool::new(false));
+        let guilds = ["100", "101", "tg:-5"];
+        let server = start_alert_discord(&mut st, &guilds, &lost, respond).await;
+        for guild in ["101", "200", "300", "tg:-5"] {
+            push_unread(&st, "health_low", &format!("h{guild}"), guild, 1);
+        }
+
+        // Discord grants 101, the team shows 200 and a Telegram chat needs no
+        // check. Only 300 is foreign.
+        let count = unread_count(&st, &ticket_client(&[])).await;
+        assert_eq!(count["unread"], 3);
+        reads.lock().unwrap().clear();
+
+        let unfit: [&[(&str, &str)]; 7] = [
+            &[],
+            &[("scope", "")],
+            &[("scope", "101")],
+            &[("scope", "account:a")],
+            &[("scope", "guild:300")],
+            &[("guild", "101")],
+            // The account has access there, but no alert is from that server.
+            &[("scope", "guild:100")],
+        ];
+        // The check of 101 and 100 is granted first, then left open.
+        for (code, requests) in [(200, 2), (503, 1)] {
+            status.store(code, Ordering::SeqCst);
+            // Access alone isn't enough. The answer and the requests are those
+            // of an unknown ID, whichever alert it is.
+            for extra in unfit {
+                let query = ticket_client(extra);
+                let missing = read_one_logged(&st, &reads, "missing", &query).await;
+                let (answer, _) = &missing;
+                assert_eq!(answer.0, StatusCode::NOT_FOUND, "{extra:?} {code}");
+                for id in ["h101", "h200", "h300", "htg:-5"] {
+                    let hidden = read_one_logged(&st, &reads, id, &query).await;
+                    assert_eq!(hidden, missing, "{id} {extra:?} {code}");
+                    assert!(!is_read(&st, id), "{id} {extra:?} {code}");
+                }
+            }
+
+            // With the exact scope an open check stops none of them, and a
+            // viewer needs no right to moderate.
+            for (guild, requests) in [("101", requests), ("200", 0), ("tg:-5", 0)] {
+                let (id, scope) = (format!("h{guild}"), format!("guild:{guild}"));
+                let exact = ticket_client(&[("scope", scope.as_str())]);
+                let (answer, log) = read_one_logged(&st, &reads, &id, &exact).await;
+                assert_eq!(answer.0, StatusCode::OK, "{id} {code}");
+                assert_eq!(log.len(), requests, "{id} {code} {log:?}");
+                assert!(is_read(&st, &id), "{id} {code}");
+                st.store.mark_alert_read(&id, false).unwrap();
+            }
+        }
+
+        // A client without both markers doesn't know that it has to send the
+        // scope. Nothing is checked for it, not even a wrong one.
+        let old: [&[(&str, &str)]; 4] = [
+            &[],
+            &[V2],
+            &[("ticket_alerts", "1")],
+            &[V2, ("scope", "guild:100")],
+        ];
+        for client in old {
+            for id in ["h101", "h200"] {
+                let (answer, log) = read_one_logged(&st, &reads, id, client).await;
+                assert_eq!(answer.0, StatusCode::OK, "{id} {client:?}");
+                assert!(log.is_empty(), "{id} {client:?} {log:?}");
+                assert!(is_read(&st, id), "{id} {client:?}");
+                st.store.mark_alert_read(id, false).unwrap();
+            }
+        }
+
+        // A personal alert belongs to no server, so it needs no scope.
+        let mut personal = st.store.get_alert("h101").unwrap();
+        personal.id = "personal".into();
+        personal.scope = "account:a".into();
+        st.store.push_alert(&personal).unwrap();
+        for extra in unfit {
+            let (answer, _) = read_one(&st, "personal", &ticket_client(extra)).await;
+            assert_eq!(answer, StatusCode::OK, "{extra:?}");
+            assert!(is_read(&st, "personal"), "{extra:?}");
+            st.store.mark_alert_read("personal", false).unwrap();
+        }
         server.abort();
         drop(st);
         std::fs::remove_file(path).unwrap();
