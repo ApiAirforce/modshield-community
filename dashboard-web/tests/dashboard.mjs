@@ -57,6 +57,8 @@ const countQueries = [];
 const alertPosts = [];
 // Every alert request needs both: the new cursors and protected ticket warnings.
 const alertOptIn = {cursor_version:"2", ticket_alerts:"1"};
+// Only the confirmation of a single alert also announces that it sends the scope of a server alert.
+const singleOptIn = {...alertOptIn, ack_scope:"1"};
 // State of the "sparse" list: a Discord check is still open, the team role grants read access.
 let openChecks = false;
 let teamRole = false;
@@ -107,7 +109,7 @@ async function respond(route) {
   if (/^\/api\/alerts(\/|$)/.test(path)) {
     const query = Object.fromEntries(url.searchParams);
     // Without both parameters the server hides protected warnings like for an old dashboard.
-    for (const [name, value] of Object.entries(alertOptIn)) {
+    for (const [name, value] of Object.entries(path.endsWith("/read") ? singleOptIn : alertOptIn)) {
       if (query[name] !== value) errors.push(`${request.method()} ${path} without ${name}=${value}`);
     }
     if (request.method() === "POST") alertPosts.push({path, ...query});
@@ -418,7 +420,7 @@ try {
   ]);
   assert.match(confirmation.url(), /[?&]scope=guild%3A123(&|$)/);
   await page.getByText("You cannot acknowledge this alert",{exact:true}).waitFor();
-  assert.deepEqual(alertPosts.at(-1), {path:"/api/alerts/ticket/read", ...alertOptIn, scope:"guild:123"});
+  assert.deepEqual(alertPosts.at(-1), {path:"/api/alerts/ticket/read", ...singleOptIn, scope:"guild:123"});
   assert.equal(await pending.count(), 2);
   // A refresh after the server refused a stale permission removes only the
   // protected control. The ordinary notification can still be marked read.
@@ -590,7 +592,7 @@ try {
   await retryCheck.waitFor({state:"detached"});
   await pendingAccess.waitFor({state:"detached"});
   assert.equal(protectedAlert.read,true);
-  assert.deepEqual(alertPosts.at(-1), {path:"/api/alerts/ticket/read", ...alertOptIn, scope:"guild:999123"});
+  assert.deepEqual(alertPosts.at(-1), {path:"/api/alerts/ticket/read", ...singleOptIn, scope:"guild:999123"});
   await page.setViewportSize(priorViewport);
 
   // An open check without any visible warning must not look like an empty inbox, neither in
@@ -633,7 +635,7 @@ try {
   await page.getByText("Discord access check is still pending",{exact:true}).waitFor();
   assert.equal(await retryCheck.count(),1);
   // No server is selected here, so the scope comes from the alert itself.
-  assert.deepEqual(alertPosts.at(-1), {path:"/api/alerts/ticket/read", ...alertOptIn, scope:"guild:999123"});
+  assert.deepEqual(alertPosts.at(-1), {path:"/api/alerts/ticket/read", ...singleOptIn, scope:"guild:999123"});
   teamRole = false;
   openChecks = false;
   await retryCheck.click();
@@ -788,7 +790,7 @@ try {
     return alertPosts.slice(first);
   };
   // An ordinary server alert is confirmed with its own scope, just like a ticket warning.
-  const noticeRead = {path:"/api/alerts/notice/read", ...alertOptIn};
+  const noticeRead = {path:"/api/alerts/notice/read", ...singleOptIn};
   assert.deepEqual(await confirmAlert("health_low"), [{...noticeRead, scope:"guild:123"}]);
   await pending.waitFor({state:"detached"});
   // An account alert belongs to no server and is confirmed without a scope.

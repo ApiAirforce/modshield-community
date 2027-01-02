@@ -182,6 +182,35 @@ fn move_ticket_alerts_in(w: &redb::WriteTransaction) -> Result<(), String> {
     Ok(())
 }
 
+/// What an acknowledgement decides on, read in the transaction that writes it.
+pub(crate) struct AlertAccess {
+    pub(crate) account: Option<Account>,
+    /// The raw ids of all servers its teams show the account, with its role there.
+    pub(crate) roles: std::collections::HashMap<String, TeamRole>,
+    /// The session row. Its content belongs to the dashboard.
+    pub(crate) session: String,
+}
+
+/// Why an alert was not acknowledged. Nothing was written in any of these cases.
+#[derive(Debug)]
+pub(crate) enum AckError {
+    /// The session behind the request is revoked, expired or not this account's.
+    SessionGone,
+    /// There is no such alert, or the session must not learn that there is one.
+    NotFound,
+    /// The session sees the alert but may not acknowledge it.
+    Denied,
+    /// Like `Denied`, but an unfinished check could still allow it.
+    Unverified,
+    Store(String),
+}
+
+impl From<String> for AckError {
+    fn from(e: String) -> Self {
+        Self::Store(e)
+    }
+}
+
 /// A Slack workspace the bot has seen (Events API).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SlackTeam {
@@ -377,7 +406,8 @@ pub struct GuildClaim {
 pub enum ClaimError {
     /// The session behind the request has ended, or its account is blocked.
     SessionGone,
-    /// The team role or the verified Discord identity is no longer there.
+    /// The team role or the verified Discord identity is no longer there, or the
+    /// Discord claim comes from an impersonated session.
     Forbidden,
     /// A team already holds this guild.
     Taken,
@@ -2968,7 +2998,8 @@ impl RedbStore {
     /// the Discord identity the live check confirmed is still linked, and the
     /// account's team role may claim. An impersonated session also needs a
     /// delegation that is still valid. Exclusive: of two racing claims only one
-    /// wins. A Discord claim without a `discord_uid` is refused.
+    /// wins. A Discord claim is refused without a `discord_uid` and from any
+    /// impersonated session.
     pub fn commit_guild_claim(
         &self,
         claim: &GuildClaim,
@@ -3022,12 +3053,15 @@ impl RedbStore {
                 Some(uid) => account.has_identity("discord", uid),
                 None => claim.platform != "discord",
             };
+            // The linked identity is the account's own. Nobody acting for the
+            // account may turn it into lasting access to a server.
+            let direct = claim.platform != "discord" || !impersonated;
             let may_claim = members
                 .get(Self::team_member_key(&claim.team_id, account_id).as_str())
                 .map_err(|e| e.to_string())?
                 .and_then(|v| serde_json::from_str::<TeamMember>(v.value()).ok())
                 .is_some_and(|m| m.role.can_edit_guild());
-            if !linked || !may_claim {
+            if !direct || !linked || !may_claim {
                 return Err(ClaimError::Forbidden);
             }
             if !Self::claim_in(&mut cfg, claim)? {
@@ -3843,11 +3877,11 @@ impl RedbStore {
         Ok(true)
     }
 
+    #[cfg(test)]
     pub fn get_alert(&self, id: &str) -> Option<Alert> {
         // One transaction for both tables, as in `all_alerts`.
         let r = self.db.begin_read().ok()?;
         let ordinary = Self::get_str_in(&r, ALERTS, id);
-        #[cfg(test)]
         self.commit_between_reads();
         ordinary
             .or_else(|| Self::get_str_in(&r, TICKET_ALERTS, id))
@@ -3887,6 +3921,8 @@ impl RedbStore {
         v
     }
 
+    /// Not for requests, see [`Self::acknowledge_alert`].
+    #[cfg(test)]
     pub fn mark_alert_read(&self, id: &str, read: bool) -> Result<(), String> {
         let mut a = self
             .get_alert(id)
@@ -3904,9 +3940,8 @@ impl RedbStore {
             .collect()
     }
 
-    /// The account and the raw ids of all servers its teams show it now, on every
-    /// platform and in any role. Both come from one read transaction, so a change
-    /// meanwhile is in the whole result or not at all.
+    /// [`Self::alert_access_in`] in a read transaction of its own.
+    #[cfg(test)]
     pub fn alert_access_snapshot(
         &self,
         account_id: &str,
@@ -3915,9 +3950,98 @@ impl RedbStore {
         Self::alert_access_in(&r, account_id)
     }
 
-    /// [`Self::alert_access_snapshot`] inside the caller's read transaction. An
-    /// index row alone grants nothing: the team, the membership and the claim it
-    /// stands for must exist. A failed read is an error, not a missing server.
+    /// [`Self::alert_access_in`] for a request of the session at `key`, or `None`
+    /// if [`Self::alert_session_in`] refuses it in the same transaction.
+    pub fn alert_session_snapshot(
+        &self,
+        key: &str,
+        account_id: &str,
+        actor: Option<&str>,
+        is_operator: impl Fn(&Account) -> bool,
+    ) -> Result<Option<(Account, std::collections::HashSet<String>)>, String> {
+        let r = self.db.begin_read().map_err(|e| e.to_string())?;
+        let cfg = r.open_table(CONFIG).map_err(|e| e.to_string())?;
+        let accounts = r.open_table(ACCOUNTS).map_err(|e| e.to_string())?;
+        let members = r.open_table(TEAM_MEMBERS).map_err(|e| e.to_string())?;
+        if !Self::alert_session_in(
+            &cfg,
+            &accounts,
+            &members,
+            key,
+            account_id,
+            actor,
+            is_operator,
+        )? {
+            return Ok(None);
+        }
+        let (account, guilds) = Self::alert_access_in(&r, account_id)?;
+        Ok(account.map(|account| (account, guilds)))
+    }
+
+    /// Whether the session at `key` is live, belongs to `expected` and was opened
+    /// by `actor`, if any, whose delegation is still valid. The rules are those of
+    /// [`Self::commit_guild_claim`], applied inside the caller's read or write
+    /// transaction. `is_operator` must not access the store.
+    fn alert_session_in(
+        cfg: &impl ReadableTable<&'static str, &'static str>,
+        accounts: &impl ReadableTable<&'static str, &'static str>,
+        members: &impl ReadableTable<&'static str, &'static str>,
+        key: &str,
+        expected: &str,
+        actor: Option<&str>,
+        is_operator: impl Fn(&Account) -> bool,
+    ) -> Result<bool, String> {
+        let now = chrono::Utc::now().timestamp();
+        let session: Option<serde_json::Value> = Self::json_row_in(cfg, key)?;
+        let session = session.filter(|s| {
+            s["account_id"] == expected
+                && s["impersonator_id"] == serde_json::json!(actor)
+                && s["expires_unix"].as_i64().is_some_and(|t| t > now)
+        });
+        let enabled = |id: &str| -> Result<Option<Account>, String> {
+            let account: Option<Account> = Self::json_row_in(accounts, id)?;
+            Ok(account.filter(|a| !a.disabled))
+        };
+        let (Some(session), Some(account)) = (session, enabled(expected)?) else {
+            return Ok(false);
+        };
+        // A forced re-login doesn't end an impersonated session.
+        let Some(actor_id) = actor else {
+            return Ok(!account.operator.require_relogin);
+        };
+        let Some(actor) = enabled(actor_id)?.filter(|a| !a.operator.require_relogin) else {
+            return Ok(false);
+        };
+        if account.operator.block_impersonation || is_operator(&account) {
+            return Ok(false);
+        }
+        let role = |team_id: &str, id: &str| -> Result<Option<TeamRole>, String> {
+            let key = Self::team_member_key(team_id, id);
+            let member: Option<TeamMember> = Self::json_row_in(members, &key)?;
+            Ok(member.map(|m| m.role))
+        };
+        match session["impersonation_via"].as_str() {
+            Some("operator") => Ok(is_operator(&actor)),
+            // The row doesn't say which team allowed it, so every team that
+            // would allow it now counts.
+            Some("team") => {
+                for team_id in Self::index_rests_in(cfg, &Self::acct_team_key(actor_id, ""))? {
+                    let owner = role(&team_id, actor_id)? == Some(TeamRole::Owner);
+                    if owner && role(&team_id, expected)?.is_some() {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// The account and the raw ids of all servers its teams show it now, on every
+    /// platform and in any role. Both come from the caller's read transaction, so a
+    /// change meanwhile is in the whole result or not at all. An index row alone
+    /// grants nothing: the team, the membership and the claim it stands for must
+    /// exist. A failed read is an error, not a missing server.
     fn alert_access_in(
         r: &redb::ReadTransaction,
         account_id: &str,
@@ -3926,27 +4050,41 @@ impl RedbStore {
         let teams = r.open_table(TEAMS).map_err(|e| e.to_string())?;
         let members = r.open_table(TEAM_MEMBERS).map_err(|e| e.to_string())?;
         let accounts = r.open_table(ACCOUNTS).map_err(|e| e.to_string())?;
+        let (account, roles) =
+            Self::account_roles_in(&cfg, &teams, &members, &accounts, account_id)?;
+        Ok((account, roles.into_keys().collect()))
+    }
+
+    /// The account and its role on every server its teams show it, from the
+    /// tables of one transaction.
+    fn account_roles_in(
+        cfg: &impl ReadableTable<&'static str, &'static str>,
+        teams: &impl ReadableTable<&'static str, &'static str>,
+        members: &impl ReadableTable<&'static str, &'static str>,
+        accounts: &impl ReadableTable<&'static str, &'static str>,
+        account_id: &str,
+    ) -> Result<(Option<Account>, std::collections::HashMap<String, TeamRole>), String> {
         let raw = accounts.get(account_id).map_err(|e| e.to_string())?;
         let account: Option<Account> = raw
             .map(|v| serde_json::from_str(v.value()).map_err(|e| e.to_string()))
             .transpose()?;
-        let mut guilds = std::collections::HashSet::new();
-        for team_id in Self::index_rests_in(&cfg, &Self::acct_team_key(account_id, ""))? {
+        let mut roles = std::collections::HashMap::new();
+        for team_id in Self::index_rests_in(cfg, &Self::acct_team_key(account_id, ""))? {
             let key = Self::team_member_key(&team_id, account_id);
-            let team: Option<Team> = Self::json_row_in(&teams, &team_id)?;
-            let member: Option<TeamMember> = Self::json_row_in(&members, &key)?;
-            if team.is_none() || member.is_none() {
+            let team: Option<Team> = Self::json_row_in(teams, &team_id)?;
+            let member: Option<TeamMember> = Self::json_row_in(members, &key)?;
+            let (Some(_), Some(member)) = (team, member) else {
                 continue;
-            }
-            for guild in Self::index_rests_in(&cfg, &Self::team_guild_key(&team_id, ""))? {
+            };
+            for guild in Self::index_rests_in(cfg, &Self::team_guild_key(&team_id, ""))? {
                 let key = Self::guild_team_key(&guild);
-                let claim: Option<GuildClaim> = Self::json_row_in(&cfg, &key)?;
+                let claim: Option<GuildClaim> = Self::json_row_in(cfg, &key)?;
                 if claim.is_some_and(|c| c.team_id == team_id) {
-                    guilds.insert(guild);
+                    roles.insert(guild, member.role);
                 }
             }
         }
-        Ok((account, guilds))
+        Ok((account, roles))
     }
 
     /// What follows `prefix` in every key that starts with it. Reads only those rows.
@@ -3975,6 +4113,9 @@ impl RedbStore {
         Ok(raw.and_then(|v| serde_json::from_str(v.value()).ok()))
     }
 
+    /// Not for requests: rights can change between its transactions. Those use
+    /// [`Self::acknowledge_alerts`].
+    #[cfg(test)]
     pub fn mark_scopes_read(
         &self,
         scopes: &[String],
@@ -3990,6 +4131,115 @@ impl RedbStore {
             }
         }
         Ok(n)
+    }
+
+    /// Acknowledge one alert for the session stored under `key`. That session, the
+    /// rights of its account and the alert are read in the transaction that
+    /// writes, so none of them can change before the commit. `check` decides on
+    /// this state alone. Neither callback may use the store.
+    pub(crate) fn acknowledge_alert(
+        &self,
+        id: &str,
+        key: &str,
+        account_id: &str,
+        actor: Option<&str>,
+        is_operator: impl Fn(&Account) -> bool,
+        check: impl FnOnce(&AlertAccess, &Alert) -> Result<(), AckError>,
+    ) -> Result<(), AckError> {
+        let w = self.db.begin_write().map_err(|e| e.to_string())?;
+        {
+            let mut cfg = w.open_table(CONFIG).map_err(|e| e.to_string())?;
+            let access = Self::ack_access_in(&w, &cfg, key, account_id, actor, is_operator)?;
+            let mut found: Option<Alert> = None;
+            for table in [ALERTS, TICKET_ALERTS] {
+                let rows = w.open_table(table).map_err(|e| e.to_string())?;
+                found = found.or(Self::json_row_in(&rows, id)?);
+            }
+            let mut alert = found.ok_or(AckError::NotFound)?;
+            check(&access, &alert)?;
+            alert.read = true;
+            put_alert_in(&w, &mut cfg, &alert)?;
+        }
+        self.commit_checked(w).map_err(AckError::Store)
+    }
+
+    /// [`Self::acknowledge_alert`] for every unread alert that is `allowed`. The
+    /// `rights` are worked out once, before the first alert is read. Returns the
+    /// number of alerts marked and those rights.
+    pub(crate) fn acknowledge_alerts<R>(
+        &self,
+        key: &str,
+        account_id: &str,
+        actor: Option<&str>,
+        is_operator: impl Fn(&Account) -> bool,
+        rights: impl FnOnce(&AlertAccess) -> Result<R, AckError>,
+        allowed: impl Fn(&R, &Alert) -> bool,
+    ) -> Result<(usize, R), AckError> {
+        let w = self.db.begin_write().map_err(|e| e.to_string())?;
+        let marked = {
+            let mut cfg = w.open_table(CONFIG).map_err(|e| e.to_string())?;
+            let access = Self::ack_access_in(&w, &cfg, key, account_id, actor, is_operator)?;
+            let rights = rights(&access)?;
+            let mut due: Vec<Alert> = Vec::new();
+            for table in [ALERTS, TICKET_ALERTS] {
+                let rows = w.open_table(table).map_err(|e| e.to_string())?;
+                for row in rows.iter().map_err(|e| e.to_string())? {
+                    let (_, raw) = row.map_err(|e| e.to_string())?;
+                    // No list shows a row this version can't read.
+                    let Ok(alert) = serde_json::from_str::<Alert>(raw.value()) else {
+                        continue;
+                    };
+                    if !alert.read && allowed(&rights, &alert) {
+                        due.push(alert);
+                    }
+                }
+            }
+            for alert in &mut due {
+                alert.read = true;
+                put_alert_in(&w, &mut cfg, alert)?;
+            }
+            (due.len(), rights)
+        };
+        self.commit_checked(w)?;
+        Ok(marked)
+    }
+
+    /// Check the session of an acknowledgement and read what its account may
+    /// access, inside the caller's write transaction.
+    fn ack_access_in(
+        w: &redb::WriteTransaction,
+        cfg: &impl ReadableTable<&'static str, &'static str>,
+        key: &str,
+        account_id: &str,
+        actor: Option<&str>,
+        is_operator: impl Fn(&Account) -> bool,
+    ) -> Result<AlertAccess, AckError> {
+        let teams = w.open_table(TEAMS).map_err(|e| e.to_string())?;
+        let members = w.open_table(TEAM_MEMBERS).map_err(|e| e.to_string())?;
+        let accounts = w.open_table(ACCOUNTS).map_err(|e| e.to_string())?;
+        let live = Self::alert_session_in(
+            cfg,
+            &accounts,
+            &members,
+            key,
+            account_id,
+            actor,
+            is_operator,
+        )?;
+        if !live {
+            return Err(AckError::SessionGone);
+        }
+        let row = cfg.get(key).map_err(|e| e.to_string())?;
+        let session = row
+            .map(|v| v.value().to_string())
+            .ok_or(AckError::SessionGone)?;
+        let (account, roles) =
+            Self::account_roles_in(cfg, &teams, &members, &accounts, account_id)?;
+        Ok(AlertAccess {
+            account,
+            roles,
+            session,
+        })
     }
 
     /// Discord slash-command registration health for a guild.
@@ -4583,7 +4833,7 @@ mod tests {
         refused(Some("42"), ClaimError::SessionGone);
 
         // With everything in place it goes through once. The other platforms
-        // need no Discord identity, and an impersonated session may claim too.
+        // need no Discord identity, and there an impersonated session may claim.
         sign_in("admin", now + 300, None);
         assert_eq!(attempt(Some("42")), Ok(()));
         assert_eq!(attempt(Some("42")), Err(ClaimError::Taken));
@@ -4607,7 +4857,7 @@ mod tests {
     }
 
     /// "admin" may claim for team01, which "owner" owns. "heir" is a viewer there,
-    /// "operator" is no member. Returns a claim made as "admin".
+    /// "operator" is no member. Returns a Telegram claim made as "admin".
     fn seed_delegated_claim(s: &RedbStore) -> GuildClaim {
         for id in ["owner", "admin", "heir", "operator"] {
             s.save_account(&Account {
@@ -4616,7 +4866,11 @@ mod tests {
                 email_verified: false,
                 password_hash: None,
                 display_name: id.into(),
-                identities: Vec::new(),
+                identities: vec![LinkedIdentity {
+                    provider: "discord".into(),
+                    provider_user_id: format!("uid-{id}"),
+                    username: None,
+                }],
                 created_unix: 1,
                 disabled: false,
                 ui_theme: None,
@@ -4696,6 +4950,43 @@ mod tests {
         put_delegated_session(s, key, "operator", "operator", expires);
         assert_eq!(attempt("tg:-3", |a| a.id == "operator"), Ok(()));
         refused("no longer an operator");
+    }
+
+    #[test]
+    fn a_discord_claim_needs_a_direct_session_as_it_writes() {
+        let ts = TempStore::new("claimdirect");
+        let s = &ts.store;
+        let expires = chrono::Utc::now().timestamp() + 300;
+        let key = "dash_session:delegated";
+        let seeded = seed_delegated_claim(s);
+        let attempt = |guild: &str, platform: &str, uid: Option<&str>| {
+            let claim = GuildClaim {
+                guild: guild.into(),
+                platform: platform.into(),
+                ..seeded.clone()
+            };
+            s.commit_guild_claim(&claim, key, uid, |a| a.id == "operator")
+        };
+        let server = || attempt("999123", "discord", Some("uid-admin"));
+
+        // Both delegations are valid: a chat and a workspace go through. Role and
+        // confirmed identity are there too, so only the actor is in the way.
+        for (actor, via, chat, workspace) in [
+            ("owner", "team", "tg:-1", "slack:T1"),
+            ("operator", "operator", "tg:-2", "slack:T2"),
+        ] {
+            put_delegated_session(s, key, actor, via, expires);
+            assert_eq!(server(), Err(ClaimError::Forbidden), "{via}");
+            assert!(s.get_config_blob("guild_team:999123").is_none());
+            assert!(s.get_config_blob("team_guild:team01:999123").is_none());
+            assert_eq!(attempt(chat, "telegram", None), Ok(()), "{via}");
+            assert_eq!(attempt(workspace, "slack", None), Ok(()), "{via}");
+        }
+
+        let direct = serde_json::json!({"account_id": "admin", "expires_unix": expires});
+        s.set_config_blob(key, &direct.to_string()).unwrap();
+        assert_eq!(server(), Ok(()));
+        assert_eq!(s.team_for_guild("999123").unwrap().claimed_by, "admin");
     }
 
     #[test]
@@ -5439,6 +5730,105 @@ mod tests {
         // Membership and claims of "ops" are still there, the team isn't.
         s.del_key(TEAMS, "ops").unwrap();
         assert_eq!(alert_guilds(s), ["100"]);
+    }
+
+    #[test]
+    fn alert_session_needs_its_row_its_actor_and_a_valid_delegation() {
+        let ts = TempStore::new("alertsession");
+        let s = &ts.store;
+        let now = chrono::Utc::now().timestamp();
+        let key = "dash_session:delegated";
+        let claim = seed_delegated_claim(s);
+        s.claim_guild(&claim).unwrap();
+        let live = |actor: Option<&str>, is_operator: fn(&Account) -> bool| {
+            let found = s.alert_session_snapshot(key, "admin", actor, is_operator);
+            found.unwrap().is_some()
+        };
+        let sign_in = |actor: &str, via: &str| put_delegated_session(s, key, actor, via, now + 300);
+        let own_until = |expires: i64| {
+            let row = serde_json::json!({ "account_id": "admin", "expires_unix": expires });
+            s.set_config_blob(key, &row.to_string()).unwrap();
+        };
+        let (owner, heir, operator) = (Some("owner"), Some("heir"), Some("operator"));
+
+        // The row names the account and the actor of the request, or it is the
+        // row of another one.
+        own_until(now + 300);
+        let own = s.alert_session_snapshot(key, "admin", None, |_| false);
+        let (account, guilds) = own.unwrap().unwrap();
+        assert_eq!(account.id, "admin");
+        assert!(guilds.contains(&claim.guild));
+        assert!(!live(owner, |_| false));
+        let other = s.alert_session_snapshot(key, "heir", None, |_| false);
+        assert!(other.unwrap().is_none());
+        sign_in("owner", "team");
+        assert!(live(owner, |_| false));
+        assert!(!live(None, |_| false) && !live(heir, |_| false));
+
+        // A writer gets the same answer from its own tables.
+        let w = s.db.begin_write().unwrap();
+        {
+            let cfg = w.open_table(CONFIG).unwrap();
+            let accounts = w.open_table(ACCOUNTS).unwrap();
+            let mut members = w.open_table(TEAM_MEMBERS).unwrap();
+            let check = |members: &redb::Table<'_, &'static str, &'static str>| {
+                let none = |_: &Account| false;
+                RedbStore::alert_session_in(&cfg, &accounts, members, key, "admin", owner, none)
+            };
+            assert_eq!(check(&members), Ok(true));
+            let row = RedbStore::team_member_key("team01", "owner");
+            members.remove(row.as_str()).unwrap();
+            assert_eq!(check(&members), Ok(false));
+        }
+        drop(w);
+
+        // The delegation is still there, but one of the two accounts is blocked.
+        // A forced re-login of the target ends only sessions of its own.
+        assert!(live(owner, |_| false));
+        assert!(!live(owner, |a| a.id == "admin"), "target is an operator");
+        for (id, disabled, require_relogin, block_impersonation) in [
+            ("owner", true, false, false),
+            ("owner", false, true, false),
+            ("admin", true, false, false),
+            ("admin", false, true, false),
+            ("admin", false, false, true),
+        ] {
+            let account = s.get_account(id).unwrap();
+            let mut blocked = account.clone();
+            blocked.disabled = disabled;
+            blocked.operator.require_relogin = require_relogin;
+            blocked.operator.block_impersonation = block_impersonation;
+            s.save_account(&blocked).unwrap();
+            let relogin_of_target = id == "admin" && require_relogin;
+            assert_eq!(live(owner, |_| false), relogin_of_target, "{id}");
+            if relogin_of_target {
+                own_until(now + 300);
+                assert!(!live(None, |_| false));
+                sign_in("owner", "team");
+            }
+            s.save_account(&account).unwrap();
+        }
+
+        // The row stays, but the delegation ends with the ownership or with the
+        // membership of the target.
+        s.transfer_ownership("team01", "heir").unwrap();
+        assert!(!live(owner, |_| false));
+        sign_in("heir", "team");
+        assert!(live(heir, |_| false));
+        s.remove_member("team01", "admin").unwrap();
+        assert!(!live(heir, |_| false));
+
+        sign_in("operator", "operator");
+        assert!(live(operator, |a| a.id == "operator"));
+        assert!(!live(operator, |_| false));
+
+        // An own session ends with its time or its row.
+        own_until(now - 1);
+        assert!(!live(None, |_| false));
+        own_until(now + 300);
+        assert!(live(None, |_| false));
+        s.delete_config_blob(key).unwrap();
+        assert!(!live(None, |_| false));
     }
 
     #[test]

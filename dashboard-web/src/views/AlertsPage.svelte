@@ -157,8 +157,10 @@
     loading = true;
     err = null;
     const params = new URLSearchParams(optIn);
-    // The API confirms an alert of a guild only for its exact scope, whatever its kind. Personal
-    // and operator alerts need none.
+    // With ack_scope the API confirms an alert of a guild only for its exact scope, whatever its
+    // kind. Tabs opened before this flag existed send neither for ordinary alerts.
+    if (alert) params.set("ack_scope", "1");
+    // Personal and operator alerts need no scope.
     if (alert?.scope.startsWith("guild:")) params.set("scope", alert.scope);
     if (!alert && verificationStart !== undefined) params.set("start", String(verificationStart));
     const path = alert

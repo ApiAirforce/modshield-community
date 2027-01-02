@@ -46,8 +46,8 @@ use crate::billing::{
 };
 use crate::config::{BotConfig, PanelKind};
 use crate::store::{
-    Account, Alert, ApiKey, ConfigAuditEntry, GuildClaim, LinkedIdentity, RedbStore, TeamInvite,
-    TeamRole,
+    Account, AckError, Alert, AlertAccess, ApiKey, ConfigAuditEntry, GuildClaim, LinkedIdentity,
+    RedbStore, TeamInvite, TeamRole,
 };
 
 const DISCORD_API: &str = "https://discord.com/api/v10";
@@ -2977,7 +2977,7 @@ async fn list_alerts(
     // server Discord refused is in neither, unless a team shows it.
     let rows = st.store.scoped_alerts(&select_scopes(&scopes, selected));
     let (page_scopes, open) =
-        current_alert_scopes(&st, &current, &scopes, selected, &mut verified)?;
+        readable_alert_scopes(&st, &headers, &current, &scopes, selected, &mut verified)?;
     // Evaluate visibility once per request. Rows and fingerprint share this
     // snapshot, which is independent of the stored alert rows.
     let visible: std::collections::BTreeMap<&str, bool> = page_scopes
@@ -3082,7 +3082,8 @@ async fn alerts_unread_count(
         (s, scopes, AlertAuthority::default())
     };
     let unread = st.store.scoped_unread(&scopes);
-    let (n, verification_pending) = count_unread(&st, &current, &scopes, unread, verified)?;
+    let (n, verification_pending) =
+        count_unread(&st, &headers, &current, &scopes, unread, verified)?;
     let mut body = json!({ "unread": n, "verification_pending": verification_pending });
     // As in the list, only the marker makes false a completed check.
     if takes_ticket_alerts(&q) {
@@ -3093,38 +3094,63 @@ async fn alerts_unread_count(
 
 fn count_unread(
     st: &AppState,
+    headers: &HeaderMap,
     session: &Session,
     scopes: &[String],
     unread: Vec<Alert>,
     mut verified: AlertAuthority,
 ) -> Result<(usize, bool), (StatusCode, Json<Value>)> {
-    let (scopes, pending) = current_alert_scopes(st, session, scopes, None, &mut verified)?;
+    let (scopes, pending) =
+        readable_alert_scopes(st, headers, session, scopes, None, &mut verified)?;
     let visible = visible_alerts(st, session, &scopes, unread, &verified);
     Ok((visible.len(), pending))
 }
 
 // Access can change once more after the refresh. List and count decide last,
-// with the rows loaded, and an acknowledgement after its checks. A scope lost
-// by then shows nothing, not even ordinary alerts. One snapshot has the account
-// and all servers of its teams, so ordinary alerts and warnings follow the same
-// roles. Reading a role twice could hide a warning and still call the answer
-// complete. Without a snapshot there is no answer at all.
-// A server known from the session alone shows nothing either once Discord has
-// refused every linked user. Until then its check is open: its ordinary alerts
-// are visible, and the answer says that it is incomplete.
-// Returns those of the refreshed `scopes` that remain, only the `selected` one
-// if set, and whether anything about them is open. Sets `verified.readable`.
-fn current_alert_scopes(
+// with the rows loaded. If the session or its delegation has ended by now, the
+// rows go to nobody. The same snapshot has the access of the account, so
+// nothing can end between the two decisions. Without a snapshot there is no
+// answer at all.
+fn readable_alert_scopes(
     st: &AppState,
+    headers: &HeaderMap,
     session: &Session,
     scopes: &[String],
     selected: Option<&str>,
     verified: &mut AlertAuthority,
 ) -> Result<(Vec<String>, bool), (StatusCode, Json<Value>)> {
+    let key = session_store_key(&cookie_value(headers, "session").unwrap_or_default());
+    let actor = session.impersonator_id.as_deref();
     let (account, team) = st
         .store
-        .alert_access_snapshot(&session.account_id)
-        .map_err(|e| deny(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
+        .alert_session_snapshot(&key, &session.account_id, actor, |a| {
+            account_is_operator(st, a)
+        })
+        .map_err(|e| deny(StatusCode::INTERNAL_SERVER_ERROR, &e))?
+        .ok_or_else(|| deny(StatusCode::UNAUTHORIZED, "not logged in"))?;
+    let access = (Some(account), team);
+    Ok(alert_scopes_with(
+        st, session, access, scopes, selected, verified,
+    ))
+}
+
+// A scope lost since the refresh shows nothing, not even ordinary alerts.
+// `account` and `team`, all servers of its teams, come from one snapshot, so
+// ordinary alerts and warnings follow the same roles. Reading a role twice
+// could hide a warning and still call the answer complete.
+// A server known from the session alone shows nothing either once Discord has
+// refused every linked user. Until then its check is open: its ordinary alerts
+// are visible, and the answer says that it is incomplete.
+// Returns those of the refreshed `scopes` that remain, only the `selected` one
+// if set, and whether anything about them is open. Sets `verified.readable`.
+fn alert_scopes_with(
+    st: &AppState,
+    session: &Session,
+    (account, team): (Option<Account>, std::collections::HashSet<String>),
+    scopes: &[String],
+    selected: Option<&str>,
+    verified: &mut AlertAuthority,
+) -> (Vec<String>, bool) {
     let users = discord_users(account.as_ref());
     let granted = |guild: &str| {
         let uid = verified.granted.get(guild);
@@ -3162,7 +3188,7 @@ fn current_alert_scopes(
         }
         verified.readable = Some(readable);
     }
-    Ok((scopes, open))
+    (scopes, open)
 }
 
 // Never serialize a ticket channel or count its warning based only on the
@@ -3421,7 +3447,7 @@ struct AlertAuthority {
     // bot has no access there, so the check grants and refuses nobody. Its
     // server stays in `pending`, this only tells the reason.
     bot_missing_access: std::collections::HashSet<String>,
-    // Set by `current_alert_scopes` only: the servers whose warnings it shows.
+    // Set by `alert_scopes_with` only: the servers whose warnings it shows.
     readable: Option<std::collections::HashSet<String>>,
 }
 
@@ -3742,50 +3768,151 @@ async fn alert_mark_read(
         .get("scope")
         .map(String::as_str)
         .filter(|scope| scope.starts_with("guild:") && takes_ticket_alerts(&q));
-    let (current, scopes, mut verified) = if selected.is_some() {
-        verify_and_refresh(&st, &headers, &s, selected, AlertQuery::Scoped, None).await?
+    let (current, verified) = if selected.is_some() {
+        let (current, _, verified) =
+            verify_and_refresh(&st, &headers, &s, selected, AlertQuery::Scoped, None).await?;
+        (current, verified)
     } else {
-        let scopes = alert_scopes_for_session(&st, &s);
-        (s, scopes, AlertAuthority::default())
+        (s, AlertAuthority::default())
     };
-    // The read flag is shared. After a refusal not even an ordinary alert of
-    // that server is found. Only the sent scope was checked, so what is open
-    // elsewhere doesn't matter here.
-    let (mut scopes, _) = current_alert_scopes(&st, &current, &scopes, None, &mut verified)?;
-    // A client that takes ticket warnings names the scope of every alert. No
-    // other server was checked, so even its ordinary alerts stay unknown.
-    if takes_ticket_alerts(&q) {
-        scopes.retain(|scope| !scope.starts_with("guild:") || selected == Some(scope.as_str()));
-    }
-    // The one scope whose ticket warnings are visible to this request.
-    let ticket_scope = selected.filter(|scope| {
-        scope
-            .strip_prefix("guild:")
-            .is_some_and(|guild| can_view_ticket_alerts(&st, &current, guild, &verified))
-    });
+    // Dashboards from before this marker take ticket warnings too, but may leave
+    // out the scope of an ordinary alert.
+    let exact = takes_ticket_alerts(&q) && q.get("ack_scope").is_some_and(|v| v == "1");
+    ack_one_alert(&st, &headers, &current, &id, selected, exact, &verified)
+}
+
+// What a session may acknowledge. Comes from the state its write transaction
+// has read and the Discord checks before that, never from the store itself.
+struct AckRights {
+    scopes: std::collections::HashSet<String>,
+    // Raw IDs of the servers whose ticket warnings are visible, and whether the
+    // session may acknowledge them.
+    warnings: HashMap<String, bool>,
+    // Raw IDs of the servers where an unfinished check could still allow that.
+    open: std::collections::HashSet<String>,
+}
+
+impl AckRights {
     // A missing alert and one that is not visible must look the same.
-    let alert = st
-        .store
-        .get_alert(&id)
-        .filter(|a| {
-            scopes.contains(&a.scope)
-                && (a.kind != "ticket_category_unconfirmed"
-                    || ticket_scope == Some(a.scope.as_str()))
-        })
-        .ok_or_else(|| deny(StatusCode::NOT_FOUND, "alert not found"))?;
-    if !can_ack_alert(&st, &current, &alert, &verified) {
-        // Only a visible warning gets here, and only its server was checked.
-        if verified.pending.is_empty() {
-            return Err(deny(StatusCode::FORBIDDEN, "not your alert"));
+    fn check(&self, alert: &Alert) -> Result<(), AckError> {
+        if !self.scopes.contains(&alert.scope) {
+            return Err(AckError::NotFound);
         }
-        return Err(deny(
+        if alert.kind != "ticket_category_unconfirmed" {
+            return Ok(());
+        }
+        let Some(guild) = alert.scope.strip_prefix("guild:") else {
+            return Err(AckError::NotFound);
+        };
+        match self.warnings.get(guild).copied() {
+            None => Err(AckError::NotFound),
+            Some(true) => Ok(()),
+            Some(false) if self.open.contains(guild) => Err(AckError::Unverified),
+            Some(false) => Err(AckError::Denied),
+        }
+    }
+}
+
+// The scopes follow the rules of `current_alert_scopes`: the read flag is
+// shared, so after a refusal not even an ordinary alert of that server is
+// found. A check stays open until there is a right to acknowledge. Unlike for
+// a list, a viewer role that shows the warnings doesn't settle it.
+fn ack_rights(
+    st: &AppState,
+    access: &AlertAccess,
+    verified: &AlertAuthority,
+) -> Result<AckRights, AckError> {
+    // The store has just accepted this row, so only a damaged one fails here.
+    let session: Session =
+        serde_json::from_str(&access.session).map_err(|_| AckError::SessionGone)?;
+    let account = access.account.as_ref();
+    let users = discord_users(account);
+    let active = account.is_some_and(|a| !a.disabled);
+    let can_check = !st.bot_token.is_empty() && !users.is_empty();
+    let mut scopes = std::collections::HashSet::from([format!("account:{}", session.account_id)]);
+    if account.is_some_and(|a| account_is_operator(st, a)) {
+        scopes.insert("operator".into());
+    }
+    let mut warnings = HashMap::new();
+    let mut open = std::collections::HashSet::new();
+    let own = session.guilds.iter().map(|g| &g.id);
+    for guild in own.chain(access.roles.keys()) {
+        let uid = verified.granted.get(guild);
+        let granted = uid.is_some_and(|uid| users.contains(uid));
+        let settled = verified.settles(guild, &users);
+        let role = access.roles.get(guild).copied();
+        if role.is_none() && settled && !granted {
+            continue;
+        }
+        scopes.insert(format!("guild:{guild}"));
+        if !verified.tickets {
+            continue;
+        }
+        let team_can_ack = access_decision(false, Some(role), Access::Moderate);
+        let manager = active && granted;
+        if role.is_some() || manager {
+            warnings.insert(guild.clone(), team_can_ack || manager);
+        }
+        if can_check
+            && !team_can_ack
+            && !settled
+            && session.manages(guild)
+            && guild.parse::<u64>().is_ok_and(|id| id > 0)
+        {
+            open.insert(guild.clone());
+        }
+    }
+    Ok(AckRights {
+        scopes,
+        warnings,
+        open,
+    })
+}
+
+fn ack_refused(e: AckError) -> (StatusCode, Json<Value>) {
+    let (status, error) = match &e {
+        AckError::SessionGone => (StatusCode::UNAUTHORIZED, "not logged in"),
+        AckError::NotFound => (StatusCode::NOT_FOUND, "alert not found"),
+        AckError::Denied => (StatusCode::FORBIDDEN, "not your alert"),
+        AckError::Unverified => (
             StatusCode::SERVICE_UNAVAILABLE,
             "Discord access could not be verified. Please try again.",
-        ));
-    }
+        ),
+        AckError::Store(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.as_str()),
+    };
+    deny(status, error)
+}
+
+// The end of `alert_mark_read`, with nothing left to wait for. `selected` is the
+// server scope that was checked. A ticket warning is found only through it, with
+// `exact` every other alert of a server as well.
+fn ack_one_alert(
+    st: &AppState,
+    headers: &HeaderMap,
+    session: &Session,
+    id: &str,
+    selected: Option<&str>,
+    exact: bool,
+    verified: &AlertAuthority,
+) -> ApiResult {
+    let token = cookie_value(headers, "session").unwrap_or_default();
     st.store
-        .mark_alert_read(&id, true)
-        .map_err(|e| deny(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
+        .acknowledge_alert(
+            id,
+            &session_store_key(&token),
+            &session.account_id,
+            session.impersonator_id.as_deref(),
+            |account| account_is_operator(st, account),
+            |access, alert| {
+                let scope = alert.scope.as_str();
+                let exact = exact || alert.kind == "ticket_category_unconfirmed";
+                if exact && scope.starts_with("guild:") && selected != Some(scope) {
+                    return Err(AckError::NotFound);
+                }
+                ack_rights(st, access, verified)?.check(alert)
+            },
+        )
+        .map_err(ack_refused)?;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -3795,22 +3922,39 @@ async fn alerts_read_all(
     Query(q): Query<HashMap<String, String>>,
 ) -> ApiResult {
     let s = require_session(&st, &headers)?;
-    let (current, scopes, mut verified) = if takes_ticket_alerts(&q) {
+    let (current, verified) = if takes_ticket_alerts(&q) {
         let start = q.get("start").and_then(|v| v.parse::<usize>().ok());
-        verify_and_refresh(&st, &headers, &s, None, AlertQuery::Acknowledge, start).await?
+        let (current, _, verified) =
+            verify_and_refresh(&st, &headers, &s, None, AlertQuery::Acknowledge, start).await?;
+        (current, verified)
     } else {
-        let scopes = alert_scopes_for_session(&st, &s);
-        (s, scopes, AlertAuthority::default())
+        (s, AlertAuthority::default())
     };
-    // The read flag is shared. Leave alerts alone that the list hides.
-    let (scopes, open) = current_alert_scopes(&st, &current, &scopes, None, &mut verified)?;
-    let n = st
+    ack_all_alerts(&st, &headers, &current, &verified)
+}
+
+// The end of `alerts_read_all`, with nothing left to wait for.
+fn ack_all_alerts(
+    st: &AppState,
+    headers: &HeaderMap,
+    session: &Session,
+    verified: &AlertAuthority,
+) -> ApiResult {
+    let token = cookie_value(headers, "session").unwrap_or_default();
+    let (n, rights) = st
         .store
-        .mark_scopes_read(&scopes, |a| can_ack_alert(&st, &current, a, &verified))
-        .map_err(|e| deny(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
+        .acknowledge_alerts(
+            &session_store_key(&token),
+            &session.account_id,
+            session.impersonator_id.as_deref(),
+            |account| account_is_operator(st, account),
+            |access| ack_rights(st, access, verified),
+            |rights: &AckRights, alert| rights.check(alert).is_ok(),
+        )
+        .map_err(ack_refused)?;
     // This says only whether eligible servers could be verified, even
     // when no warning exists. Return the number actually acknowledged.
-    let incomplete = open || !verified.pending.is_empty();
+    let incomplete = !rights.open.is_empty();
     Ok(Json(
         json!({ "ok": !incomplete, "marked": n, "incomplete": incomplete }),
     ))
@@ -6080,6 +6224,9 @@ async fn claim_guild(
     // The snapshot is as old as the login. A new Discord claim needs the right
     // a linked identity has on that server now, whatever the team role is.
     let (s, gi, uid) = if platform == "discord" {
+        // That identity belongs to the account, and the claim outlasts the
+        // session. Nobody else may use it for that. The commit checks again.
+        deny_if_impersonating(&s)?;
         // The check skips a server where a team role already allows enough.
         // Only a claimed one has such a role, and it can't be claimed again.
         if st.store.team_for_guild(&b.guild).is_some() {
@@ -10238,6 +10385,12 @@ mod tests {
         [&[V2, ("ticket_alerts", "1")][..], extra].concat()
     }
 
+    /// What the dashboard sends to acknowledge one alert, followed by `extra`.
+    /// A tab opened before `ack_scope` existed sends [`ticket_client`] alone.
+    fn ack_client<'a>(extra: &[(&'a str, &'a str)]) -> Vec<(&'a str, &'a str)> {
+        ticket_client(&[&[("ack_scope", "1")][..], extra].concat())
+    }
+
     fn tickets_query(extra: &[(&str, &str)]) -> Query<HashMap<String, String>> {
         alert_query(&ticket_client(extra))
     }
@@ -10707,7 +10860,9 @@ mod tests {
 
         // The current dashboard encodes the scope in the same route.
         let scope = urlencode("guild:101");
-        let uri = format!("/api/alerts/w7/read?cursor_version=2&ticket_alerts=1&scope={scope}");
+        let uri = format!(
+            "/api/alerts/w7/read?cursor_version=2&ticket_alerts=1&ack_scope=1&scope={scope}"
+        );
         assert_eq!(send_own(&app, "POST", &uri).await.0, StatusCode::OK);
         assert!(is_read(&st, "w7"));
         server.abort();
@@ -10993,18 +11148,20 @@ mod tests {
             &[("guild", "101")],
         ];
         for extra in unfit {
-            let query = ticket_client(extra);
-            let missing = read_one_logged(&st, &reads, "missing", &query).await;
-            let (answer, log) = &missing;
-            assert_eq!(answer.0, StatusCode::NOT_FOUND, "{extra:?}");
-            assert!(log.is_empty(), "{extra:?} {log:?}");
-            for id in ["w101", "w300"] {
-                let hidden = read_one_logged(&st, &reads, id, &query).await;
-                assert_eq!(hidden, missing, "{id} {extra:?}");
+            // An open old tab gets no further than the current dashboard.
+            for query in [ticket_client(extra), ack_client(extra)] {
+                let missing = read_one_logged(&st, &reads, "missing", &query).await;
+                let (answer, log) = &missing;
+                assert_eq!(answer.0, StatusCode::NOT_FOUND, "{query:?}");
+                assert!(log.is_empty(), "{query:?} {log:?}");
+                for id in ["w101", "w300"] {
+                    let hidden = read_one_logged(&st, &reads, id, &query).await;
+                    assert_eq!(hidden, missing, "{id} {query:?}");
+                }
+                let (refused, log) = read_one_logged(&st, &reads, "w200", &query).await;
+                assert_ne!(refused.0, StatusCode::OK, "{query:?}");
+                assert!(log.is_empty(), "{query:?} {log:?}");
             }
-            let (refused, log) = read_one_logged(&st, &reads, "w200", &query).await;
-            assert_ne!(refused.0, StatusCode::OK, "{extra:?}");
-            assert!(log.is_empty(), "{extra:?} {log:?}");
         }
 
         // An authorised scope of another server checks only that server.
@@ -11096,7 +11253,7 @@ mod tests {
             // Access alone isn't enough. The answer and the requests are those
             // of an unknown ID, whichever alert it is.
             for extra in unfit {
-                let query = ticket_client(extra);
+                let query = ack_client(extra);
                 let missing = read_one_logged(&st, &reads, "missing", &query).await;
                 let (answer, _) = &missing;
                 assert_eq!(answer.0, StatusCode::NOT_FOUND, "{extra:?} {code}");
@@ -11108,27 +11265,45 @@ mod tests {
             }
 
             // With the exact scope an open check stops none of them, and a
-            // viewer needs no right to moderate.
+            // viewer needs no right to moderate. An old tab may send it too.
             for (guild, requests) in [("101", requests), ("200", 0), ("tg:-5", 0)] {
                 let (id, scope) = (format!("h{guild}"), format!("guild:{guild}"));
-                let exact = ticket_client(&[("scope", scope.as_str())]);
-                let (answer, log) = read_one_logged(&st, &reads, &id, &exact).await;
-                assert_eq!(answer.0, StatusCode::OK, "{id} {code}");
-                assert_eq!(log.len(), requests, "{id} {code} {log:?}");
-                assert!(is_read(&st, &id), "{id} {code}");
-                st.store.mark_alert_read(&id, false).unwrap();
+                let exact = [("scope", scope.as_str())];
+                for query in [ack_client(&exact), ticket_client(&exact)] {
+                    let (answer, log) = read_one_logged(&st, &reads, &id, &query).await;
+                    assert_eq!(answer.0, StatusCode::OK, "{query:?} {code}");
+                    assert_eq!(log.len(), requests, "{query:?} {code} {log:?}");
+                    assert!(is_read(&st, &id), "{query:?} {code}");
+                    st.store.mark_alert_read(&id, false).unwrap();
+                }
             }
         }
 
-        // A client without both markers doesn't know that it has to send the
-        // scope. Nothing is checked for it, not even a wrong one.
-        let old: [&[(&str, &str)]; 4] = [
+        // Only all three markers together promise the scope. Any other client,
+        // like a tab opened before `ack_scope` existed, acknowledges ordinary
+        // alerts without it, and Discord isn't asked. Foreign alerts and ticket
+        // warnings stay unknown to it, even if Discord would grant the server.
+        status.store(200, Ordering::SeqCst);
+        push_warning(&st, "w101", "101", 1);
+        let old: [&[(&str, &str)]; 7] = [
             &[],
             &[V2],
             &[("ticket_alerts", "1")],
+            &[V2, ("ticket_alerts", "1")],
+            &[V2, ("ack_scope", "1")],
+            &[("ticket_alerts", "1"), ("ack_scope", "1")],
+            // Without both older markers not even a wrong scope matters.
             &[V2, ("scope", "guild:100")],
         ];
         for client in old {
+            let missing = read_one_logged(&st, &reads, "missing", client).await;
+            let (answer, _) = &missing;
+            assert_eq!(answer.0, StatusCode::NOT_FOUND, "{client:?}");
+            for id in ["w101", "h300"] {
+                let hidden = read_one_logged(&st, &reads, id, client).await;
+                assert_eq!(hidden, missing, "{id} {client:?}");
+                assert!(!is_read(&st, id), "{id} {client:?}");
+            }
             for id in ["h101", "h200"] {
                 let (answer, log) = read_one_logged(&st, &reads, id, client).await;
                 assert_eq!(answer.0, StatusCode::OK, "{id} {client:?}");
@@ -11144,7 +11319,7 @@ mod tests {
         personal.scope = "account:a".into();
         st.store.push_alert(&personal).unwrap();
         for extra in unfit {
-            let (answer, _) = read_one(&st, "personal", &ticket_client(extra)).await;
+            let (answer, _) = read_one(&st, "personal", &ack_client(extra)).await;
             assert_eq!(answer, StatusCode::OK, "{extra:?}");
             assert!(is_read(&st, "personal"), "{extra:?}");
             st.store.mark_alert_read("personal", false).unwrap();
@@ -11376,7 +11551,7 @@ mod tests {
         // The rest of the handler, once the test has changed something.
         let count = |(session, scopes, verified): (Session, Vec<String>, AlertAuthority)| {
             let unread = st.store.scoped_unread(&scopes);
-            count_unread(&st, &session, &scopes, unread, verified).unwrap()
+            count_unread(&st, &own_headers(), &session, &scopes, unread, verified).unwrap()
         };
 
         // The viewer role that made a check of 100 unnecessary ends.
@@ -11436,10 +11611,166 @@ mod tests {
         // Only 100 counts. Its check is finished, so nothing is open. A client
         // that doesn't take ticket warnings gets its ordinary message alone.
         let old = AlertAuthority::default();
-        let count = count_unread(&st, &session, &scopes, unread.clone(), old);
+        let count = count_unread(&st, &headers, &session, &scopes, unread.clone(), old);
         assert_eq!(count.unwrap(), (1, false));
-        let count = count_unread(&st, &session, &scopes, unread, verified);
+        let count = count_unread(&st, &headers, &session, &scopes, unread, verified);
         assert_eq!(count.unwrap(), (2, false));
+        server.abort();
+        drop(st);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// Session "own" and its checks as a bulk acknowledgement has them after its
+    /// last wait for Discord.
+    async fn refresh_for_bulk(st: &AppState) -> (Session, AlertAuthority) {
+        let headers = own_headers();
+        let session = require_session(st, &headers).unwrap();
+        let query = AlertQuery::Acknowledge;
+        let refreshed = verify_and_refresh(st, &headers, &session, None, query, None).await;
+        let (session, _, verified) = refreshed.unwrap();
+        (session, verified)
+    }
+
+    #[tokio::test]
+    async fn team_role_lost_before_the_write_leaves_even_later_messages_unread() {
+        let (mut st, path) = test_dashboard_state();
+        seed_ops_team(&st, "200");
+        let lost = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ok = |_: &str| StatusCode::OK;
+        // Server 200 comes from the team alone, 100 from the Discord list.
+        let server = start_alert_discord(&mut st, &["100"], &lost, ok).await;
+        let headers = own_headers();
+        for ticket_alerts in [true, false] {
+            join_ops(&st.store, TeamRole::Moderator);
+            push_notice(&st, "n100", "100", 1);
+            push_notice(&st, "n200", "200", 2);
+            let (session, mut verified) = refresh_for_bulk(&st).await;
+            if !ticket_alerts {
+                // Nothing is checked for an old client.
+                verified = AlertAuthority::default();
+            }
+            // The role ends, then another message for 200 arrives.
+            st.store.remove_member("ops", "a").unwrap();
+            push_notice(&st, "late", "200", 3);
+
+            for id in ["n200", "late"] {
+                let scope = Some("guild:200");
+                let single = ack_one_alert(&st, &headers, &session, id, scope, true, &verified);
+                assert_eq!(single.unwrap_err().0, StatusCode::NOT_FOUND, "{id}");
+            }
+            let bulk = ack_all_alerts(&st, &headers, &session, &verified);
+            let bulk = bulk.unwrap().0;
+            assert_eq!(bulk["marked"], 1, "{ticket_alerts}");
+            assert_eq!(bulk["incomplete"], false, "{ticket_alerts}");
+            assert!(is_read(&st, "n100"), "{ticket_alerts}");
+            for id in ["n200", "late"] {
+                assert!(!is_read(&st, id), "{id} {ticket_alerts}");
+            }
+        }
+        server.abort();
+        drop(st);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn moderator_made_viewer_before_the_write_leaves_the_check_open() {
+        let (mut st, path) = test_dashboard_state();
+        seed_ops_team(&st, "100");
+        join_ops(&st.store, TeamRole::Moderator);
+        let lost = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ok = |_: &str| StatusCode::OK;
+        let server = start_alert_discord(&mut st, &["100"], &lost, ok).await;
+        push_warning(&st, "w100", "100", 1);
+        push_notice(&st, "n100", "100", 2);
+        let headers = own_headers();
+
+        // A moderator needs no check of 100. A viewer still sees the warning,
+        // but only the check that is missing now could allow more.
+        let (session, verified) = refresh_for_bulk(&st).await;
+        assert!(verified.pending.is_empty() && verified.granted.is_empty());
+        let role = TeamRole::Viewer;
+        st.store.set_member_role("ops", "a", role).unwrap();
+        let bulk = ack_all_alerts(&st, &headers, &session, &verified);
+        let bulk = bulk.unwrap().0;
+        assert_eq!(bulk["ok"], false);
+        assert_eq!(bulk["incomplete"], true);
+        assert_eq!(bulk["marked"], 1);
+        assert!(is_read(&st, "n100"));
+        let scope = Some("guild:100");
+        let single = ack_one_alert(&st, &headers, &session, "w100", scope, true, &verified);
+        assert_eq!(single.unwrap_err().0, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(!is_read(&st, "w100"));
+
+        // The next request makes that check, and Discord grants the right.
+        let bulk = read_all(&st, &ticket_client(&[])).await;
+        assert_eq!(bulk["incomplete"], false);
+        assert_eq!(bulk["marked"], 1);
+        assert!(is_read(&st, "w100"));
+        server.abort();
+        drop(st);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn list_and_count_give_nothing_once_the_session_or_its_delegation_ended() {
+        // List and count, for an old client and for one that takes warnings.
+        async fn statuses(st: &AppState) -> Vec<StatusCode> {
+            let mut statuses = Vec::new();
+            for query in [vec![], ticket_client(&[])] {
+                let query = || alert_query(&query);
+                let list = list_alerts(State(st.clone()), own_headers(), query()).await;
+                let count = alerts_unread_count(State(st.clone()), own_headers(), query()).await;
+                for answer in [list, count] {
+                    statuses.push(answer.map_or_else(|(code, _)| code, |_| StatusCode::OK));
+                }
+            }
+            statuses
+        }
+        let (mut st, path) = test_dashboard_state();
+        seed_ops_team(&st, "200");
+        join_ops(&st.store, TeamRole::Viewer);
+        let lost = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ok = |_: &str| StatusCode::OK;
+        let server = start_alert_discord(&mut st, &["100"], &lost, ok).await;
+        let owner: Account = serde_json::from_value(json!({ "id": "owner" })).unwrap();
+        st.store.save_account(&owner).unwrap();
+        push_notice(&st, "n200", "200", 2);
+        push_warning(&st, "w100", "100", 1);
+
+        // The owner of the team uses the dashboard as its member "a".
+        let headers = own_headers();
+        let own = require_session(&st, &headers).unwrap();
+        let mut delegated = own.clone();
+        delegated.impersonator_id = Some("owner".into());
+        delegated.impersonation_via = Some("team".into());
+        put_session(&st, "own", delegated);
+        assert_eq!(statuses(&st).await, [StatusCode::OK; 4]);
+        let inbox = inbox_page(&st, &ticket_client(&[])).await;
+        assert_eq!(alert_ids(&inbox), ["n200", "w100"]);
+
+        // The ownership goes to "a" once the rows are loaded. The session row
+        // stays, and "a" may still see both alerts.
+        let session = require_session(&st, &headers).unwrap();
+        let refreshed =
+            verify_and_refresh(&st, &headers, &session, None, AlertQuery::Count, None).await;
+        let (session, scopes, mut verified) = refreshed.unwrap();
+        let unread = st.store.scoped_unread(&scopes);
+        assert_eq!(unread.len(), 2);
+        st.store.transfer_ownership("ops", "a").unwrap();
+        let listed = readable_alert_scopes(&st, &headers, &session, &scopes, None, &mut verified);
+        assert_eq!(listed.unwrap_err().0, StatusCode::UNAUTHORIZED);
+        let counted = count_unread(&st, &headers, &session, &scopes, unread, verified);
+        assert_eq!(counted.unwrap_err().0, StatusCode::UNAUTHORIZED);
+        assert_eq!(statuses(&st).await, [StatusCode::UNAUTHORIZED; 4]);
+
+        // A session of "a" itself ends with its stored row, even while the
+        // cached copy still passes the first check.
+        put_session(&st, "own", own);
+        assert_eq!(statuses(&st).await, [StatusCode::OK; 4]);
+        let key = session_store_key("own");
+        st.store.delete_config_blob(&key).unwrap();
+        assert!(require_session(&st, &headers).is_ok());
+        assert_eq!(statuses(&st).await, [StatusCode::UNAUTHORIZED; 4]);
         server.abort();
         drop(st);
         std::fs::remove_file(path).unwrap();
@@ -11629,7 +11960,7 @@ mod tests {
             let unread = st.store.scoped_unread(&scopes);
             assert_eq!(unread.len(), 3, "step {step}");
             change(&st);
-            let count = count_unread(&st, &session, &scopes, unread, verified);
+            let count = count_unread(&st, &headers, &session, &scopes, unread, verified);
             assert_eq!(count.unwrap(), expected, "step {step}");
         }
         server.abort();
@@ -12792,6 +13123,112 @@ mod tests {
         std::fs::remove_file(path).unwrap();
     }
 
+    /// Add the accounts that can act for account "a": "owner" holds team "ops",
+    /// "operator" runs the instance.
+    fn seed_claim_actors(st: &mut AppState) {
+        st.config = Arc::new(BotConfig {
+            owner_ids: vec!["90".into()],
+            ..Default::default()
+        });
+        for (id, uid) in [("owner", "80"), ("operator", "90")] {
+            let account: Account = serde_json::from_value(json!({
+                "id":id,"identities":[{"provider":"discord","provider_user_id":uid}]
+            }))
+            .unwrap();
+            st.store.save_account(&account).unwrap();
+        }
+    }
+
+    /// Let `actor` act for account "a" in session "own" from now on.
+    fn delegate_claim_session(st: &AppState, actor: &str, via: &str) {
+        let mut session = require_session(st, &own_headers()).unwrap();
+        session.impersonator_id = Some(actor.to_string());
+        session.impersonation_via = Some(via.to_string());
+        put_session(st, "own", session);
+    }
+
+    #[tokio::test]
+    async fn delegated_session_claims_chats_and_workspaces_but_no_discord_server() {
+        let (mut st, path) = test_dashboard_state();
+        seed_ops_team(&st, "900");
+        join_ops(&st.store, TeamRole::Admin);
+        seed_claim_actors(&mut st);
+        for workspace in ["T1", "T2", "T3"] {
+            st.store.record_slack_team(workspace, "Test", 1).unwrap();
+        }
+        let reads = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen = reads.clone();
+        let record = move |path: &str| {
+            seen.lock().unwrap().push(path.to_string());
+            StatusCode::OK
+        };
+        let lost = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let guilds = ["101", "tg:-1", "tg:-2", "tg:-3"];
+        let server = start_alert_discord(&mut st, &guilds, &lost, record).await;
+        let direct = require_session(&st, &own_headers()).unwrap();
+
+        // Both delegations are valid, account "a" may claim for the team and
+        // Discord would confirm its right. It isn't even asked.
+        for (actor, via, others) in [
+            ("owner", "team", ["tg:-1", "slack:T1"]),
+            ("operator", "operator", ["tg:-2", "slack:T2"]),
+        ] {
+            delegate_claim_session(&st, actor, via);
+            let guild = "101".to_string();
+            let (tid, claim) = (Path("ops".to_string()), Json(ClaimBody { guild }));
+            let result = claim_guild(State(st.clone()), own_headers(), tid, claim).await;
+            let (code, Json(answer)) = result.unwrap_err();
+            assert_eq!(code, StatusCode::FORBIDDEN, "{via}");
+            assert_eq!(answer["error"], CLAIM_IMPERSONATED, "{via}");
+            assert!(st.store.team_for_guild("101").is_none(), "{via}");
+            for guild in others {
+                let status = claim_for_ops(&st, guild).await;
+                assert_eq!(status, StatusCode::OK, "{via} {guild}");
+            }
+            assert!(reads.lock().unwrap().is_empty(), "{via}");
+        }
+
+        // Signed in itself, the same account gets all three.
+        put_session(&st, "own", direct);
+        for guild in ["tg:-3", "slack:T3", "101"] {
+            let status = claim_for_ops(&st, guild).await;
+            assert_eq!(status, StatusCode::OK, "{guild}");
+        }
+        let check = ["/guilds/101", "/guilds/101/members/73"];
+        assert_eq!(*reads.lock().unwrap(), check);
+        server.abort();
+        drop(st);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn discord_claim_fails_if_the_session_is_delegated_during_the_check() {
+        let (mut st, path) = test_dashboard_state();
+        seed_ops_team(&st, "900");
+        join_ops(&st.store, TeamRole::Admin);
+        seed_claim_actors(&mut st);
+        // Account, role, server list and Discord right all stay the same.
+        let live = st.clone();
+        let respond = move |_: &str| {
+            delegate_claim_session(&live, "owner", "team");
+            StatusCode::OK
+        };
+        let lost = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let server = start_alert_discord(&mut st, &["101"], &lost, respond).await;
+        let direct = require_session(&st, &own_headers()).unwrap();
+        assert!(!direct.is_impersonating());
+
+        // The request passes the check before Discord, the commit refuses it.
+        assert_eq!(claim_for_ops(&st, "101").await, StatusCode::FORBIDDEN);
+        let current = require_session(&st, &own_headers()).unwrap();
+        assert!(current.is_impersonating());
+        assert!(st.store.team_for_guild("101").is_none());
+        server.abort();
+        drop(st);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    const CLAIM_IMPERSONATED: &str = "not available while impersonating — stop first";
     const MISSING_ACCESS_BODY: &str = r#"{"message":"Missing Access","code":50001}"#;
     const CLAIM_ADD_BOT: &str =
         "The bot needs access to this Discord server before you can claim it.";
