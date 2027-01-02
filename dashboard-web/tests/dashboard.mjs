@@ -88,10 +88,11 @@ async function respond(route) {
   if (!path.startsWith("/api/")) {
     const file = resolve(root, "." + (request.resourceType() === "document" ? "/index.html" : path));
     assert.ok(file.startsWith(root + sep));
+    // Recorded before reading, so a request for a missing file counts too.
+    if (/^\/(assets\/theme-.*|theme)\.js$/.test(path)) themeRequests.add(path + url.search);
     const body = await readFile(file);
     const type = {".html":"text/html", ".js":"text/javascript", ".css":"text/css", ".svg":"image/svg+xml"}[extname(file)];
     if (extname(file) === ".js") assets.set(path, gzipSync(body).length);
-    if (/^\/(assets\/theme-[0-9a-f]+|theme)\.js$/.test(path)) themeRequests.add(path + url.search);
     return route.fulfill({ contentType: type, body });
   }
   calls.push(path);
@@ -352,6 +353,26 @@ try {
   ]);
   assert.ok(themeBg, "theme script did not run");
   assert.equal(appliedBg, themeBg);
+
+  // A saved preset must apply right in the inline bootstrap. This tab has its own storage and gets
+  // only the built head, every other request fails. So no client code can apply the preset later.
+  const probe = await browser.newPage({serviceWorkers:"block"});
+  try {
+    const [head] = (await readFile(resolve(root, "index.html"), "utf8")).split("</head>");
+    await probe.route("**/*", route => route.request().resourceType() === "document"
+      ? route.fulfill({contentType:"text/html", body:head}) : route.abort());
+    await probe.addInitScript(() =>
+      localStorage.setItem("modshield_ui_theme", JSON.stringify({mode:"preset", presetId:"daylight"})));
+    await probe.goto(origin + "/");
+    const [savedBg, daylightBg] = await probe.evaluate(() => [
+      document.documentElement.style.getPropertyValue("--bg"),
+      window.ModshieldTheme?.catalog.presets.daylight.colors.bg,
+    ]);
+    assert.notEqual(daylightBg, themeBg, "the probe needs a preset that differs from the default");
+    assert.equal(savedBg, daylightBg);
+  } finally {
+    await probe.close();
+  }
 
   await page.getByLabel("Tickets for Design community").click();
   await page.getByText("Example support case").first().waitFor();
