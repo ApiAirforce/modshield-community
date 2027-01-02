@@ -170,6 +170,22 @@ async function respond(route) {
       next_cursor:more ? `v2:${start}:visible:${end.created_unix}:${end.id}` : null,
       can_mark_all:rows.some(a => !a.read && a.can_acknowledge)});
   }
+  if (path === "/api/alerts" && paginated === "revoked") {
+    // Discord refused access to server 999123 and no team shows it. No answer lists it any more,
+    // not even the one to a request for that server. Server 100 still has two pages.
+    const rows = url.searchParams.get("guild") === "999123" ? [] : Array.from({length:101}, (_,i) => ({
+      ...ordinaryAlert, scope:"guild:100", id:"other-" + i, title:"Other notice", created_unix:1333 - i,
+      read:true, can_acknowledge:false, can_retry_check:false,
+    }));
+    const after = url.searchParams.get("after");
+    const offset = rows.findIndex(a => `v2:0:revoked:${a.created_unix}:${a.id}` === after) + 1;
+    const alerts = rows.slice(offset, offset + 100);
+    const more = rows.length > offset + 100;
+    const end = alerts.at(-1);
+    return send({alerts, scopes:["guild:100"], page_reset:!!after && !offset,
+      verification_version:1, verification_pending:false, verification_start:0, has_more:more,
+      next_cursor:more ? `v2:0:revoked:${end.created_unix}:${end.id}` : null, can_mark_all:false});
+  }
   if (path === "/api/alerts" && paginated) {
     const scoped = url.searchParams.get("guild") === "999123";
     const after = url.searchParams.get("after");
@@ -771,6 +787,57 @@ try {
     assert.match(refused[0].after, /^v2:/);
     assert.deepEqual(refused.slice(1), reloads);
     await page.unroute(isAlertList, refuse);
+  }
+
+  // The chosen server is gone from the answer after a refresh, on its next page, or right when it
+  // is chosen. The view must return to all servers by itself instead of showing an empty inbox
+  // and asking for the lost server again.
+  const otherNotice = page.getByText("Other notice",{exact:true});
+  for (const action of ["refresh", "next page", "choose"]) {
+    paginated = "paging";
+    await page.goto(origin + "/alerts");
+    await serverFilter.waitFor();
+    if (action !== "choose") {
+      await serverFilter.selectOption("999123");
+      await warningTitle.waitFor();
+    }
+    if (action === "refresh") {
+      await nextAlerts.click();
+      await pageTwo.waitFor();
+      // A failed request says nothing about the access, so the server stays chosen. The outage
+      // answer isn't recorded, an automatic reload after it would be.
+      const failed = alertQueries.length;
+      outage.add("/api/alerts");
+      await refreshAlerts.click();
+      await page.getByText("unavailable",{exact:true}).waitFor();
+      await page.waitForTimeout(500);
+      assert.equal(await serverFilter.inputValue(),"999123");
+      assert.deepEqual(alertQueries.slice(failed), []);
+    }
+    paginated = "revoked";
+    const first = alertQueries.length;
+    if (action === "refresh") await refreshAlerts.click();
+    else if (action === "next page") await nextAlerts.click();
+    else await serverFilter.selectOption("999123");
+    await otherNotice.first().waitFor();
+    await page.waitForTimeout(500);
+    const [sent, ...reloads] = alertQueries.slice(first);
+    assert.equal(sent.guild, "999123");
+    assert.equal(/^v2:/.test(sent.after ?? ""), action === "next page");
+    // Exactly one reload follows, without the server and the cursor.
+    assert.deepEqual(reloads, [freshList]);
+    assert.equal(await serverFilter.inputValue(),"");
+    assert.deepEqual(await serverFilter.locator("option").allTextContents(), ["All servers", "100"]);
+    assert.equal(await otherNotice.count(),100);
+    assert.equal(await emptyInbox.count(),0);
+    await pageOne.waitFor();
+    assert.ok(await previousAlerts.isDisabled());
+    // The pages start over for all servers, and Refresh stays there.
+    assert.deepEqual(await alertQuery(() => nextAlerts.click()), {...freshList, after:"v2:0:revoked:1234:other-99"});
+    await pageTwo.waitFor();
+    assert.deepEqual(await alertQuery(() => refreshAlerts.click()), freshList);
+    await pageOne.waitFor();
+    assert.equal(await serverFilter.inputValue(),"");
   }
 
   // A complete count shows its number without the incomplete status.

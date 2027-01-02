@@ -130,6 +130,13 @@
       await loadOverview(partial);
       return;
     }
+    // A marked answer names every server of the session, also one whose check is still open. If the
+    // chosen one is missing, access to it is lost. The overview chooses no server, so this can't
+    // repeat.
+    if (marked && server && r.body.scopes && !r.body.scopes.includes("guild:" + server)) {
+      await loadOverview(partial);
+      return;
+    }
     listMarked = marked;
     verificationStart = r.body.verification_start;
     cursors = r.body.page_reset ? [] : history;
