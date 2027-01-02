@@ -372,6 +372,24 @@ pub struct GuildClaim {
     pub claimed_unix: i64,
 }
 
+/// Why a guild was not claimed. Nothing was written in any of these cases.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ClaimError {
+    /// The session behind the request has ended, or its account is blocked.
+    SessionGone,
+    /// The team role or the verified Discord identity is no longer there.
+    Forbidden,
+    /// A team already holds this guild.
+    Taken,
+    Store(String),
+}
+
+impl From<String> for ClaimError {
+    fn from(e: String) -> Self {
+        Self::Store(e)
+    }
+}
+
 /// Inbox alert for operators or team members (Plan: notifications).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Alert {
@@ -2944,28 +2962,89 @@ impl RedbStore {
         out
     }
 
-    /// Claim a guild into a team (writes `guild_team:` + `team_guild:` in one
-    /// txn). Exclusive: errors if the guild is already claimed (the compare and
-    /// the write are in the same transaction, so two racing claims can't both win).
-    pub fn claim_guild(&self, claim: &GuildClaim) -> Result<(), String> {
-        let cj = serde_json::to_string(claim).map_err(|e| e.to_string())?;
+    /// Claim a guild into a team for `claim.claimed_by`. What the caller checked
+    /// can have changed since, so this transaction decides: the session at
+    /// `session_key` is live and belongs to that account, the account is active,
+    /// the Discord identity the live check confirmed is still linked, and the
+    /// account's team role may claim. Exclusive: of two racing claims only one
+    /// wins. A Discord claim without a `discord_uid` is refused.
+    pub fn commit_guild_claim(
+        &self,
+        claim: &GuildClaim,
+        session_key: &str,
+        discord_uid: Option<&str>,
+    ) -> Result<(), ClaimError> {
+        let account_id = claim.claimed_by.as_str();
+        let now = chrono::Utc::now().timestamp();
         let w = self.db.begin_write().map_err(|e| e.to_string())?;
         {
             let mut cfg = w.open_table(CONFIG).map_err(|e| e.to_string())?;
-            if cfg
-                .get(Self::guild_team_key(&claim.guild).as_str())
+            let session = cfg
+                .get(session_key)
                 .map_err(|e| e.to_string())?
-                .is_some()
-            {
+                .and_then(|v| serde_json::from_str::<serde_json::Value>(v.value()).ok())
+                .filter(|s| {
+                    s["account_id"] == account_id
+                        && s["expires_unix"].as_i64().is_some_and(|t| t > now)
+                })
+                .ok_or(ClaimError::SessionGone)?;
+            // A forced re-login doesn't end an impersonated session.
+            let impersonated = !session["impersonator_id"].is_null();
+            let accounts = w.open_table(ACCOUNTS).map_err(|e| e.to_string())?;
+            let account = accounts
+                .get(account_id)
+                .map_err(|e| e.to_string())?
+                .and_then(|v| serde_json::from_str::<Account>(v.value()).ok())
+                .filter(|a| !a.disabled && (impersonated || !a.operator.require_relogin))
+                .ok_or(ClaimError::SessionGone)?;
+            let linked = match discord_uid {
+                Some(uid) => account.has_identity("discord", uid),
+                None => claim.platform != "discord",
+            };
+            let members = w.open_table(TEAM_MEMBERS).map_err(|e| e.to_string())?;
+            let may_claim = members
+                .get(Self::team_member_key(&claim.team_id, account_id).as_str())
+                .map_err(|e| e.to_string())?
+                .and_then(|v| serde_json::from_str::<TeamMember>(v.value()).ok())
+                .is_some_and(|m| m.role.can_edit_guild());
+            if !linked || !may_claim {
+                return Err(ClaimError::Forbidden);
+            }
+            if !Self::claim_in(&mut cfg, claim)? {
+                return Err(ClaimError::Taken);
+            }
+        }
+        self.commit_checked(w)?;
+        Ok(())
+    }
+
+    /// Write `guild_team:` + `team_guild:` inside the caller's transaction.
+    /// Returns `false` (nothing written) if the guild is already claimed.
+    fn claim_in(
+        cfg: &mut redb::Table<'_, &'static str, &'static str>,
+        claim: &GuildClaim,
+    ) -> Result<bool, String> {
+        let key = Self::guild_team_key(&claim.guild);
+        if cfg.get(key.as_str()).map_err(|e| e.to_string())?.is_some() {
+            return Ok(false);
+        }
+        let json = serde_json::to_string(claim).map_err(|e| e.to_string())?;
+        cfg.insert(key.as_str(), json.as_str())
+            .map_err(|e| e.to_string())?;
+        let index = Self::team_guild_key(&claim.team_id, &claim.guild);
+        cfg.insert(index.as_str(), "").map_err(|e| e.to_string())?;
+        Ok(true)
+    }
+
+    /// A claim for fixtures. Checks only that the guild is free, not who claims it.
+    #[cfg(test)]
+    pub fn claim_guild(&self, claim: &GuildClaim) -> Result<(), String> {
+        let w = self.db.begin_write().map_err(|e| e.to_string())?;
+        {
+            let mut cfg = w.open_table(CONFIG).map_err(|e| e.to_string())?;
+            if !Self::claim_in(&mut cfg, claim)? {
                 return Err("that server is already claimed by a team".to_string());
             }
-            cfg.insert(Self::guild_team_key(&claim.guild).as_str(), cj.as_str())
-                .map_err(|e| e.to_string())?;
-            cfg.insert(
-                Self::team_guild_key(&claim.team_id, &claim.guild).as_str(),
-                "",
-            )
-            .map_err(|e| e.to_string())?;
         }
         w.commit().map_err(|e| e.to_string())
     }
@@ -3776,6 +3855,77 @@ impl RedbStore {
             .collect()
     }
 
+    /// The account and the raw ids of all servers its teams show it now, on every
+    /// platform and in any role. Both come from one read transaction, so a change
+    /// meanwhile is in the whole result or not at all.
+    pub fn alert_access_snapshot(
+        &self,
+        account_id: &str,
+    ) -> Result<(Option<Account>, std::collections::HashSet<String>), String> {
+        let r = self.db.begin_read().map_err(|e| e.to_string())?;
+        Self::alert_access_in(&r, account_id)
+    }
+
+    /// [`Self::alert_access_snapshot`] inside the caller's read transaction. An
+    /// index row alone grants nothing: the team, the membership and the claim it
+    /// stands for must exist. A failed read is an error, not a missing server.
+    fn alert_access_in(
+        r: &redb::ReadTransaction,
+        account_id: &str,
+    ) -> Result<(Option<Account>, std::collections::HashSet<String>), String> {
+        let cfg = r.open_table(CONFIG).map_err(|e| e.to_string())?;
+        let teams = r.open_table(TEAMS).map_err(|e| e.to_string())?;
+        let members = r.open_table(TEAM_MEMBERS).map_err(|e| e.to_string())?;
+        let accounts = r.open_table(ACCOUNTS).map_err(|e| e.to_string())?;
+        let raw = accounts.get(account_id).map_err(|e| e.to_string())?;
+        let account: Option<Account> = raw
+            .map(|v| serde_json::from_str(v.value()).map_err(|e| e.to_string()))
+            .transpose()?;
+        let mut guilds = std::collections::HashSet::new();
+        for team_id in Self::index_rests_in(&cfg, &Self::acct_team_key(account_id, ""))? {
+            let key = Self::team_member_key(&team_id, account_id);
+            let team: Option<Team> = Self::json_row_in(&teams, &team_id)?;
+            let member: Option<TeamMember> = Self::json_row_in(&members, &key)?;
+            if team.is_none() || member.is_none() {
+                continue;
+            }
+            for guild in Self::index_rests_in(&cfg, &Self::team_guild_key(&team_id, ""))? {
+                let key = Self::guild_team_key(&guild);
+                let claim: Option<GuildClaim> = Self::json_row_in(&cfg, &key)?;
+                if claim.is_some_and(|c| c.team_id == team_id) {
+                    guilds.insert(guild);
+                }
+            }
+        }
+        Ok((account, guilds))
+    }
+
+    /// What follows `prefix` in every key that starts with it. Reads only those rows.
+    fn index_rests_in(
+        t: &impl ReadableTable<&'static str, &'static str>,
+        prefix: &str,
+    ) -> Result<Vec<String>, String> {
+        let mut rests = Vec::new();
+        for row in t.range(prefix..).map_err(|e| e.to_string())? {
+            let (key, _) = row.map_err(|e| e.to_string())?;
+            let Some(rest) = key.value().strip_prefix(prefix) else {
+                break;
+            };
+            rests.push(rest.to_string());
+        }
+        Ok(rests)
+    }
+
+    /// One JSON row. `None` if it is missing or this version can't read it, for
+    /// example a role it doesn't know.
+    fn json_row_in<T: serde::de::DeserializeOwned>(
+        t: &impl ReadableTable<&'static str, &'static str>,
+        key: &str,
+    ) -> Result<Option<T>, String> {
+        let raw = t.get(key).map_err(|e| e.to_string())?;
+        Ok(raw.and_then(|v| serde_json::from_str(v.value()).ok()))
+    }
+
     pub fn mark_scopes_read(
         &self,
         scopes: &[String],
@@ -4274,6 +4424,126 @@ mod tests {
             s.team_for_guild("orphan_guild").is_none(),
             "claim on a missing team → unclaimed"
         );
+    }
+
+    #[test]
+    fn a_claim_checks_role_identity_account_and_session_as_it_writes() {
+        let ts = TempStore::new("claimcheck");
+        let s = &ts.store;
+        let now = chrono::Utc::now().timestamp();
+        let key = "dash_session:claimer";
+        let sign_in = |account: &str, expires: i64, actor: Option<&str>| {
+            let row = serde_json::json!({
+                "account_id": account,
+                "expires_unix": expires,
+                "impersonator_id": actor,
+            });
+            s.set_config_blob(key, &row.to_string()).unwrap();
+        };
+        let admin = Account {
+            id: "admin".into(),
+            email: None,
+            email_verified: false,
+            password_hash: None,
+            display_name: "Admin".into(),
+            identities: vec![LinkedIdentity {
+                provider: "discord".into(),
+                provider_user_id: "42".into(),
+                username: None,
+            }],
+            created_unix: 1,
+            disabled: false,
+            ui_theme: None,
+            operator: Default::default(),
+        };
+        s.save_account(&admin).unwrap();
+        s.create_team("team01", "T", "owner", 1).unwrap();
+        let member = |role: TeamRole| TeamMember {
+            team_id: "team01".into(),
+            account_id: "admin".into(),
+            role,
+            added_unix: 2,
+            added_by: "owner".into(),
+        };
+        let claim = |guild: &str, platform: &str| GuildClaim {
+            guild: guild.into(),
+            team_id: "team01".into(),
+            name: "G".into(),
+            icon: None,
+            platform: platform.into(),
+            claimed_by: "admin".into(),
+            claimed_unix: now,
+        };
+        let server = claim("999123", "discord");
+        let attempt = |uid: Option<&str>| s.commit_guild_claim(&server, key, uid);
+        let refused = |uid: Option<&str>, why: ClaimError| {
+            assert_eq!(attempt(uid), Err(why));
+            assert!(s.get_config_blob("guild_team:999123").is_none());
+            assert!(s.get_config_blob("team_guild:team01:999123").is_none());
+        };
+        sign_in("admin", now + 300, None);
+
+        // The role was enough when the request started and ends before the write.
+        for role in [TeamRole::Moderator, TeamRole::Viewer] {
+            s.add_member(&member(TeamRole::Admin)).unwrap();
+            s.set_member_role("team01", "admin", role).unwrap();
+            refused(Some("42"), ClaimError::Forbidden);
+        }
+        s.remove_member("team01", "admin").unwrap();
+        refused(Some("42"), ClaimError::Forbidden);
+
+        // A demotion that commits while the claim waits for its transaction.
+        s.add_member(&member(TeamRole::Admin)).unwrap();
+        let w = s.db.begin_write().unwrap();
+        {
+            let mut members = w.open_table(TEAM_MEMBERS).unwrap();
+            let row = RedbStore::team_member_key("team01", "admin");
+            let json = serde_json::to_string(&member(TeamRole::Moderator)).unwrap();
+            members.insert(row.as_str(), json.as_str()).unwrap();
+        }
+        let waited = std::thread::scope(|scope| {
+            let waiting = scope.spawn(|| attempt(Some("42")));
+            // Enough time for a claim that reads the role too early to read it.
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            w.commit().unwrap();
+            waiting.join().unwrap()
+        });
+        assert_eq!(waited, Err(ClaimError::Forbidden));
+        refused(Some("42"), ClaimError::Forbidden);
+        s.add_member(&member(TeamRole::Admin)).unwrap();
+
+        // Only the identity Discord confirmed counts, and only while it is linked.
+        refused(Some("43"), ClaimError::Forbidden);
+        refused(None, ClaimError::Forbidden);
+
+        for (disabled, require_relogin) in [(true, false), (false, true)] {
+            let mut blocked = admin.clone();
+            blocked.disabled = disabled;
+            blocked.operator.require_relogin = require_relogin;
+            s.save_account(&blocked).unwrap();
+            refused(Some("42"), ClaimError::SessionGone);
+        }
+        s.save_account(&admin).unwrap();
+
+        sign_in("admin", now - 1, None);
+        refused(Some("42"), ClaimError::SessionGone);
+        sign_in("owner", now + 300, None);
+        refused(Some("42"), ClaimError::SessionGone);
+        s.delete_config_blob(key).unwrap();
+        refused(Some("42"), ClaimError::SessionGone);
+
+        // With everything in place it goes through once. The other platforms
+        // need no Discord identity, and an impersonated session may claim too.
+        sign_in("admin", now + 300, None);
+        assert_eq!(attempt(Some("42")), Ok(()));
+        assert_eq!(attempt(Some("42")), Err(ClaimError::Taken));
+        let chat = claim("tg:-100500", "telegram");
+        assert_eq!(s.commit_guild_claim(&chat, key, None), Ok(()));
+        sign_in("admin", now + 300, Some("owner"));
+        let workspace = claim("slack:T1", "slack");
+        assert_eq!(s.commit_guild_claim(&workspace, key, None), Ok(()));
+        assert_eq!(s.team_for_guild("999123").unwrap().claimed_by, "admin");
+        assert_eq!(s.guilds_for_team("team01").len(), 3);
     }
 
     #[test]
@@ -4893,6 +5163,111 @@ mod tests {
             assert_eq!(s.get_alert("a1").unwrap().kind, kind);
             assert_eq!(s.list_alerts(10).len(), 1);
         }
+    }
+
+    /// Account "a" owns team "own" and is a viewer in team "ops" of account "b".
+    /// Team "other" with server 300 is none of its business.
+    fn seed_alert_access(s: &RedbStore) {
+        let account: Account = serde_json::from_str(r#"{"id":"a"}"#).unwrap();
+        s.save_account(&account).unwrap();
+        for (team, owner) in [("own", "a"), ("ops", "b"), ("other", "b")] {
+            s.create_team(team, "Team", owner, 1).unwrap();
+        }
+        s.add_member(&TeamMember {
+            team_id: "ops".into(),
+            account_id: "a".into(),
+            role: TeamRole::Viewer,
+            added_unix: 2,
+            added_by: "b".into(),
+        })
+        .unwrap();
+        for (team, owner, guild) in [
+            ("own", "a", "100"),
+            ("ops", "b", "slack:T1"),
+            ("ops", "b", "tg:-5"),
+            ("other", "b", "300"),
+        ] {
+            s.claim_guild(&GuildClaim {
+                guild: guild.into(),
+                team_id: team.into(),
+                name: "Server".into(),
+                icon: None,
+                platform: String::new(),
+                claimed_by: owner.into(),
+                claimed_unix: 3,
+            })
+            .unwrap();
+        }
+    }
+
+    /// The servers in the snapshot of account "a", sorted.
+    fn alert_guilds(s: &RedbStore) -> Vec<String> {
+        let (_, guilds) = s.alert_access_snapshot("a").unwrap();
+        let mut guilds: Vec<String> = guilds.into_iter().collect();
+        guilds.sort();
+        guilds
+    }
+
+    #[test]
+    fn alert_access_covers_all_teams_roles_and_platforms() {
+        let ts = TempStore::new("alertaccess");
+        let s = &ts.store;
+        seed_alert_access(s);
+        for role in [TeamRole::Viewer, TeamRole::Moderator, TeamRole::Admin] {
+            s.set_member_role("ops", "a", role).unwrap();
+            assert_eq!(alert_guilds(s), ["100", "slack:T1", "tg:-5"], "{role:?}");
+        }
+        let (account, _) = s.alert_access_snapshot("a").unwrap();
+        assert_eq!(account.unwrap().id, "a");
+        let (account, guilds) = s.alert_access_snapshot("nobody").unwrap();
+        assert!(account.is_none() && guilds.is_empty());
+
+        // A damaged account is an error, not an unknown one.
+        s.put_str(ACCOUNTS, "a", "{").unwrap();
+        assert!(s.alert_access_snapshot("a").is_err());
+    }
+
+    #[test]
+    fn alert_access_ignores_index_rows_that_outlived_their_team_or_claim() {
+        let ts = TempStore::new("alertaccessindex");
+        let s = &ts.store;
+        seed_alert_access(s);
+        let servers = ["100", "slack:T1", "tg:-5"];
+        // "a" isn't in "other", and server 300 isn't claimed by "own".
+        let key = RedbStore::acct_team_key("a", "other");
+        s.put_str(CONFIG, &key, "owner").unwrap();
+        let key = RedbStore::team_guild_key("own", "300");
+        s.put_str(CONFIG, &key, "").unwrap();
+        assert_eq!(alert_guilds(s), servers);
+        // A role from a newer version grants nothing either.
+        let member = r#"{"team_id":"other","account_id":"a","role":"later"}"#;
+        let key = RedbStore::team_member_key("other", "a");
+        s.put_str(TEAM_MEMBERS, &key, member).unwrap();
+        assert_eq!(alert_guilds(s), servers);
+        // Membership and claims of "ops" are still there, the team isn't.
+        s.del_key(TEAMS, "ops").unwrap();
+        assert_eq!(alert_guilds(s), ["100"]);
+    }
+
+    #[test]
+    fn alert_access_takes_account_teams_and_claims_from_one_moment() {
+        let ts = TempStore::new("alertaccesssnapshot");
+        let s = &ts.store;
+        seed_alert_access(s);
+        let before = s.db.begin_read().unwrap();
+        s.remove_member("ops", "a").unwrap();
+        s.unclaim_guild("own", "100").unwrap();
+        let mut account = s.get_account("a").unwrap();
+        account.disabled = true;
+        s.save_account(&account).unwrap();
+
+        // A read that began before the three changes sees none of them.
+        let (account, guilds) = RedbStore::alert_access_in(&before, "a").unwrap();
+        assert!(!account.unwrap().disabled);
+        assert_eq!(guilds.len(), 3);
+        let (account, guilds) = s.alert_access_snapshot("a").unwrap();
+        assert!(account.unwrap().disabled);
+        assert!(guilds.is_empty());
     }
 
     /// The change commits right after the first table was read. With one

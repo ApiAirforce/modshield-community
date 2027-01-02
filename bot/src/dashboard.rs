@@ -3080,7 +3080,7 @@ async fn alerts_unread_count(
         (s, scopes, AlertAuthority::default())
     };
     let unread = st.store.scoped_unread(&scopes);
-    let (n, verification_pending) = count_unread(&st, &current, &scopes, unread, verified);
+    let (n, verification_pending) = count_unread(&st, &current, &scopes, unread, verified)?;
     let mut body = json!({ "unread": n, "verification_pending": verification_pending });
     // As in the list, only the marker makes false a completed check.
     if takes_ticket_alerts(&q) {
@@ -3090,18 +3090,38 @@ async fn alerts_unread_count(
 }
 
 // Access can change once more after the refresh. Decide last, with the rows
-// loaded. A scope lost by then counts nothing, not even ordinary alerts. For
-// each other server decide only once: its warnings count, or it still needs a
-// check, or no check could show them. Reading a role twice could hide a
-// warning and still call the count complete.
+// loaded. A scope lost by then counts nothing, not even ordinary alerts. One
+// snapshot has the account and all servers of its teams, so ordinary alerts
+// and warnings follow the same roles. Reading a role twice could hide a
+// warning and still call the count complete. Without a snapshot there is no
+// count at all.
+// A server known from the session alone counts nothing either once Discord
+// has refused every linked user. Until then its check is open: its ordinary
+// alerts count, and the count says that it is incomplete.
 fn count_unread(
     st: &AppState,
     session: &Session,
     scopes: &[String],
     unread: Vec<Alert>,
     mut verified: AlertAuthority,
-) -> (usize, bool) {
-    let current = alert_scopes_for_session(st, session);
+) -> Result<(usize, bool), (StatusCode, Json<Value>)> {
+    let (account, team) = st
+        .store
+        .alert_access_snapshot(&session.account_id)
+        .map_err(|e| deny(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
+    let users = discord_users(account.as_ref());
+    let granted = |guild: &str| {
+        let uid = verified.granted.get(guild);
+        uid.is_some_and(|uid| users.contains(uid))
+    };
+    let refused = |guild: &str| verified.settles(guild, &users) && !granted(guild);
+    let mut current = vec![format!("account:{}", session.account_id)];
+    if account.as_ref().is_some_and(|a| account_is_operator(st, a)) {
+        current.push("operator".into());
+    }
+    let own = session.guilds.iter().map(|g| &g.id);
+    let servers = own.filter(|guild| !refused(guild)).chain(&team);
+    current.extend(servers.map(|guild| format!("guild:{guild}")));
     // The rows cover the scopes of the refresh. Those of a scope added since
     // then are missing, so the count stays open. Leaving out those of a lost
     // scope doesn't make it incomplete.
@@ -3109,16 +3129,11 @@ fn count_unread(
     let mut scopes = scopes.to_vec();
     scopes.retain(|scope| current.contains(scope));
     if verified.tickets {
-        let account = st.store.get_account(&session.account_id);
         let active = account.as_ref().is_some_and(|a| !a.disabled);
-        let users = discord_users(account.as_ref());
         let can_check = !st.bot_token.is_empty() && !users.is_empty();
         let mut readable = std::collections::HashSet::new();
         for guild in scopes.iter().filter_map(|s| s.strip_prefix("guild:")) {
-            let granted = verified.granted.get(guild);
-            if team_can_view_tickets(st, session, guild)
-                || (active && granted.is_some_and(|uid| users.contains(uid)))
-            {
+            if team.contains(guild) || (active && granted(guild)) {
                 readable.insert(guild.to_owned());
             } else if can_check
                 && session.manages(guild)
@@ -3131,7 +3146,7 @@ fn count_unread(
         verified.readable = Some(readable);
     }
     let visible = visible_alerts(st, session, &scopes, unread, &verified);
-    (visible.len(), pending)
+    Ok((visible.len(), pending))
 }
 
 // Never serialize a ticket channel or count its warning based only on the
@@ -3386,6 +3401,10 @@ struct AlertAuthority {
     // Only candidates whose check timed out or never completed. This is
     // display state for a scoped retry, never authorization for a write.
     pending: std::collections::HashSet<String>,
+    // Raw IDs of the servers where Discord answered 403 with code 50001. The
+    // bot has no access there, so the check grants and refuses nobody. Its
+    // server stays in `pending`, this only tells the reason.
+    bot_missing_access: std::collections::HashSet<String>,
     // Set by `count_unread` only: the servers whose warnings it counts.
     readable: Option<std::collections::HashSet<String>>,
 }
@@ -3564,7 +3583,7 @@ async fn verify_alert_servers(
                 let server = match reads.get(&path, auth).await {
                     Ok(value) => value,
                     Err(DiscordReadError::Missing) => return Ok((None, users.clone())),
-                    Err(DiscordReadError::Unavailable) => return Err(()),
+                    Err(error) => return Err(error),
                 };
                 if server["id"].as_str() != Some(guild.as_str())
                     || server["owner_id"].as_str().is_none()
@@ -3577,7 +3596,7 @@ async fn verify_alert_servers(
                         })
                     })
                 {
-                    return Err(());
+                    return Err(DiscordReadError::Unavailable);
                 }
                 let mut refused = Vec::new();
                 let mut unavailable = false;
@@ -3592,6 +3611,8 @@ async fn verify_alert_servers(
                             unavailable = true;
                             continue;
                         }
+                        // Without access the bot can't check the others either.
+                        Err(error) => return Err(error),
                     };
                     if member["user"]["id"].as_str() != Some(user.as_str())
                         || !member["roles"]
@@ -3607,7 +3628,7 @@ async fn verify_alert_servers(
                     refused.push(user.clone());
                 }
                 if unavailable {
-                    Err(())
+                    Err(DiscordReadError::Unavailable)
                 } else {
                     Ok((None, refused))
                 }
@@ -3616,20 +3637,19 @@ async fn verify_alert_servers(
             // rate limit or bad payload. Only verified results leave pending.
             let result = tokio::time::timeout(guild_deadline, lookup)
                 .await
-                .ok()
-                .and_then(Result::ok);
+                .unwrap_or(Err(DiscordReadError::Unavailable));
             if let Some(snapshot) = snapshot {
                 if let Ok(mut map) = starts.lock() {
                     if let Some(current) = map.get_mut(&key) {
                         match &result {
-                            Some((Some(uid), _)) => {
+                            Ok((Some(uid), _)) => {
                                 let index =
                                     users.iter().position(|u| *u == uid.as_str()).unwrap_or(0);
                                 *current = Arc::new(index);
                             }
                             // Only advance a still-current incomplete pass. A
                             // late timeout cannot displace a newer live grant.
-                            None if Arc::ptr_eq(current, &snapshot) => {
+                            Err(_) if Arc::ptr_eq(current, &snapshot) => {
                                 *current = Arc::new((first + 1) % users.len());
                             }
                             _ => {}
@@ -3637,21 +3657,26 @@ async fn verify_alert_servers(
                     }
                 }
             }
-            let (uid, refused) = result?;
-            Some((guild, uid, refused))
+            (guild, result)
         }
     });
     // Bound the *whole* request as well as each guild. Retain all completed
     // verifications and cancel queued and in-flight work on deadline.
     let mut results = lookups.buffer_unordered(4);
     let collect = async {
-        while let Some(result) = results.next().await {
-            if let Some((guild, uid, refused)) = result {
-                verified.pending.remove(&guild);
-                verified.refused.insert(guild.clone(), refused);
-                if let Some(uid) = uid {
-                    verified.granted.insert(guild, uid);
+        while let Some((guild, result)) = results.next().await {
+            match result {
+                Ok((uid, refused)) => {
+                    verified.pending.remove(&guild);
+                    verified.refused.insert(guild.clone(), refused);
+                    if let Some(uid) = uid {
+                        verified.granted.insert(guild, uid);
+                    }
                 }
+                Err(DiscordReadError::BotMissingAccess) => {
+                    verified.bot_missing_access.insert(guild);
+                }
+                Err(_) => {}
             }
         }
     };
@@ -5983,6 +6008,7 @@ async fn claim_guild(
     Path(tid): Path<String>,
     Json(b): Json<ClaimBody>,
 ) -> ApiResult {
+    use crate::store::ClaimError;
     let (s, role) = require_team_role(&st, &headers, &tid)?;
     if !role.can_edit_guild() {
         return Err(deny(
@@ -6026,7 +6052,7 @@ async fn claim_guild(
     };
     // The snapshot is as old as the login. A new Discord claim needs the right
     // a linked identity has on that server now, whatever the team role is.
-    let (s, gi) = if platform == "discord" {
+    let (s, gi, uid) = if platform == "discord" {
         // The check skips a server where a team role already allows enough.
         // Only a claimed one has such a role, and it can't be claimed again.
         if st.store.team_for_guild(&b.guild).is_some() {
@@ -6038,17 +6064,27 @@ async fn claim_guild(
         let scope = format!("guild:{}", b.guild);
         let (_, _, verified) =
             verify_and_refresh(&st, &headers, &s, Some(&scope), AlertQuery::Scoped, None).await?;
+        // Discord locks the bot out of this server. Trying again won't help.
+        if verified.bot_missing_access.contains(&b.guild) {
+            return Err(deny(
+                StatusCode::FORBIDDEN,
+                "The bot needs access to this Discord server before you can claim it.",
+            ));
+        }
         // Session, role, server list, account and identity can all have
         // changed while Discord answered. No await from here to the write.
-        let (s, role) = require_team_role(&st, &headers, &tid)?;
-        let listed = s.guilds.iter().find(|g| g.id == b.guild).cloned();
+        let (current, role) = require_team_role(&st, &headers, &tid)?;
+        if current.account_id != s.account_id {
+            return Err(deny(StatusCode::FORBIDDEN, "session changed"));
+        }
+        let listed = current.guilds.iter().find(|g| g.id == b.guild).cloned();
         let Some(gi) = listed.filter(|_| role.can_edit_guild()) else {
             return Err(deny(
                 StatusCode::FORBIDDEN,
                 "you can no longer claim this server for the team",
             ));
         };
-        if !verified_manager(&st, &s, &b.guild, &verified) {
+        if !verified_manager(&st, &current, &b.guild, &verified) {
             if st.bot_token.is_empty() || !verified.pending.is_empty() {
                 return Err(deny(
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -6060,9 +6096,10 @@ async fn claim_guild(
                 "you need the Manage Server permission on Discord to claim this server",
             ));
         }
-        (s, gi)
+        let uid = verified.granted.get(&b.guild).cloned();
+        (current, gi, uid)
     } else {
-        (s, gi)
+        (s, gi, None)
     };
     let claim = GuildClaim {
         guild: b.guild.clone(),
@@ -6073,9 +6110,23 @@ async fn claim_guild(
         claimed_by: s.account_id.clone(),
         claimed_unix: chrono::Utc::now().timestamp(),
     };
+    // Another request can still change the role, account, identity or session up
+    // to the write. The transaction that stores the claim has the last word.
+    let token = cookie_value(&headers, "session").unwrap_or_default();
     st.store
-        .claim_guild(&claim)
-        .map_err(|e| deny(StatusCode::CONFLICT, &e))?;
+        .commit_guild_claim(&claim, &session_store_key(&token), uid.as_deref())
+        .map_err(|e| match e {
+            ClaimError::SessionGone => deny(StatusCode::UNAUTHORIZED, "not logged in"),
+            ClaimError::Forbidden => deny(
+                StatusCode::FORBIDDEN,
+                "you can no longer claim this server for the team",
+            ),
+            ClaimError::Taken => deny(
+                StatusCode::CONFLICT,
+                "that server is already claimed by a team",
+            ),
+            ClaimError::Store(e) => deny(StatusCode::INTERNAL_SERVER_ERROR, &e),
+        })?;
     Ok(Json(json!({"ok": true})))
 }
 
@@ -9476,8 +9527,14 @@ async fn discord_get(http: &reqwest::Client, path: &str, auth: &str) -> Option<V
         .ok()
 }
 
+/// Discord's JSON error code "Missing Access".
+const DISCORD_MISSING_ACCESS: u64 = 50001;
+
 enum DiscordReadError {
     Missing,
+    /// 403 with [`DISCORD_MISSING_ACCESS`]: the bot has no access to the server.
+    BotMissingAccess,
+    /// Anything else, including every other 403. Worth a retry.
     Unavailable,
 }
 
@@ -9499,6 +9556,19 @@ async fn discord_get_url(
         .map_err(|_| DiscordReadError::Unavailable)?;
     if res.status() == StatusCode::NOT_FOUND {
         return Err(DiscordReadError::Missing);
+    }
+    if res.status() == StatusCode::FORBIDDEN {
+        // Cloudflare and other missing permissions answer 403 as well. Only the
+        // code in a complete JSON body says that the bot has no access. Callers
+        // without their own deadline must not wait for a body that stalls.
+        let limit = std::time::Duration::from_secs(1);
+        let body = tokio::time::timeout(limit, res.json::<Value>()).await;
+        return Err(match body {
+            Ok(Ok(error)) if error["code"] == DISCORD_MISSING_ACCESS => {
+                DiscordReadError::BotMissingAccess
+            }
+            _ => DiscordReadError::Unavailable,
+        });
     }
     if !res.status().is_success() {
         return Err(DiscordReadError::Unavailable);
@@ -11162,7 +11232,7 @@ mod tests {
         // The rest of the handler, once the test has changed something.
         let count = |(session, scopes, verified): (Session, Vec<String>, AlertAuthority)| {
             let unread = st.store.scoped_unread(&scopes);
-            count_unread(&st, &session, &scopes, unread, verified)
+            count_unread(&st, &session, &scopes, unread, verified).unwrap()
         };
 
         // The viewer role that made a check of 100 unnecessary ends.
@@ -11223,9 +11293,104 @@ mod tests {
         // that doesn't take ticket warnings gets its ordinary message alone.
         let old = AlertAuthority::default();
         let count = count_unread(&st, &session, &scopes, unread.clone(), old);
-        assert_eq!(count, (1, false));
+        assert_eq!(count.unwrap(), (1, false));
         let count = count_unread(&st, &session, &scopes, unread, verified);
-        assert_eq!(count, (2, false));
+        assert_eq!(count.unwrap(), (2, false));
+        server.abort();
+        drop(st);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn refused_server_counts_ordinary_alerts_only_through_a_team() {
+        use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+        let (mut st, path) = test_dashboard_state();
+        seed_ops_team(&st, "101");
+        let status = Arc::new(AtomicU16::new(200));
+        let current = status.clone();
+        let respond = move |_: &str| StatusCode::from_u16(current.load(Ordering::SeqCst)).unwrap();
+        // With 200 Discord grants 100 and refuses 101, with 404 it refuses
+        // both. With 503 neither check finishes.
+        let lost = Arc::new(AtomicBool::new(true));
+        let server = start_alert_discord(&mut st, &["100", "101"], &lost, respond).await;
+        for guild in ["100", "101"] {
+            push_unread(&st, "health_low", &format!("h{guild}"), guild, 2);
+            push_warning(&st, &format!("w{guild}"), guild, 1);
+        }
+
+        // A viewer of 101 sees both of its alerts, whatever Discord answers.
+        for (viewer, code, unread, pending) in [
+            (false, 200, 2, false),
+            (false, 404, 0, false),
+            (false, 503, 2, true),
+            (true, 200, 4, false),
+            (true, 404, 2, false),
+            (true, 503, 3, true),
+        ] {
+            if viewer {
+                join_ops(&st.store, TeamRole::Viewer);
+            }
+            status.store(code, Ordering::SeqCst);
+            let count = unread_count(&st, &ticket_client(&[])).await;
+            assert_eq!(count["unread"], unread, "{viewer} {code}");
+            assert_eq!(count["verification_pending"], pending, "{viewer} {code}");
+
+            // Nothing is checked for an old client, so nothing is refused.
+            let old = unread_count(&st, &[]).await;
+            assert_eq!(old["unread"], 2, "{viewer} {code}");
+            assert_eq!(old["verification_pending"], false, "{viewer} {code}");
+        }
+        server.abort();
+        drop(st);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn refusal_is_weighed_against_the_access_after_the_rows() {
+        type Change = fn(&AppState);
+        let (mut st, path) = test_dashboard_state();
+        seed_ops_team(&st, "101");
+        let lost = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let ok = |_: &str| StatusCode::OK;
+        // Discord refuses user 73 on 101 and would grant user 74.
+        let server = start_alert_discord(&mut st, &["101"], &lost, ok).await;
+        push_unread(&st, "health_low", "h101", "101", 2);
+        push_warning(&st, "w101", "101", 1);
+        // A personal alert doesn't depend on any server.
+        let mut personal = st.store.get_alert("h101").unwrap();
+        personal.id = "personal".into();
+        personal.scope = "account:a".into();
+        st.store.push_alert(&personal).unwrap();
+
+        // What changes once the rows are loaded, and the count after it.
+        let steps: [(Change, (usize, bool)); 4] = [
+            // The refusal is final.
+            (|_| {}, (1, false)),
+            // A new team role shows 101 in spite of it.
+            (|st| join_ops(&st.store, TeamRole::Viewer), (3, false)),
+            // The viewer's count skipped 101. Without the role it is
+            // unchecked, which is no refusal.
+            (
+                |st| {
+                    st.store.remove_member("ops", "a").unwrap();
+                },
+                (2, true),
+            ),
+            // The refusal of user 73 doesn't cover user 74.
+            (|st| add_alert_user(st, "74"), (2, true)),
+        ];
+        let headers = own_headers();
+        for (step, (change, expected)) in steps.into_iter().enumerate() {
+            let session = require_session(&st, &headers).unwrap();
+            let refreshed =
+                verify_and_refresh(&st, &headers, &session, None, AlertQuery::Count, None).await;
+            let (session, scopes, verified) = refreshed.unwrap();
+            let unread = st.store.scoped_unread(&scopes);
+            assert_eq!(unread.len(), 3, "step {step}");
+            change(&st);
+            let count = count_unread(&st, &session, &scopes, unread, verified);
+            assert_eq!(count.unwrap(), expected, "step {step}");
+        }
         server.abort();
         drop(st);
         std::fs::remove_file(path).unwrap();
@@ -12380,5 +12545,143 @@ mod tests {
         server.abort();
         drop(st);
         std::fs::remove_file(path).unwrap();
+    }
+
+    const MISSING_ACCESS_BODY: &str = r#"{"message":"Missing Access","code":50001}"#;
+    const CLAIM_ADD_BOT: &str =
+        "The bot needs access to this Discord server before you can claim it.";
+    const CLAIM_RETRY: &str = "Discord access could not be verified. Please try again.";
+    const CLAIM_NO_RIGHT: &str =
+        "you need the Manage Server permission on Discord to claim this server";
+
+    /// Error answers from Discord as status and raw body, then the status and
+    /// message a claim ends with.
+    const DISCORD_ERRORS: [(u16, &str, u16, &str); 8] = [
+        (403, MISSING_ACCESS_BODY, 403, CLAIM_ADD_BOT),
+        // Another permission, no code, Cloudflare's page, a body cut off, none.
+        (403, r#"{"code":50013}"#, 503, CLAIM_RETRY),
+        (403, r#"{"message":"50001"}"#, 503, CLAIM_RETRY),
+        (403, "<html>error code: 50001</html>", 503, CLAIM_RETRY),
+        (403, r#"{"code":50001"#, 503, CLAIM_RETRY),
+        (403, "", 503, CLAIM_RETRY),
+        // The code alone says nothing, it needs the 403.
+        (404, MISSING_ACCESS_BODY, 403, CLAIM_NO_RIGHT),
+        (503, MISSING_ACCESS_BODY, 503, CLAIM_RETRY),
+    ];
+
+    /// The path that fails, with its status and raw body.
+    type DiscordFailure = Arc<Mutex<(&'static str, u16, &'static str)>>;
+
+    /// [`start_alert_discord`] for server 101, where user 73 has the right. Only
+    /// the path in `failure` answers with the error given there.
+    async fn start_failing_discord(
+        st: &mut AppState,
+        failure: &DiscordFailure,
+    ) -> tokio::task::JoinHandle<()> {
+        let lost = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ok = |_: &str| StatusCode::OK;
+        // Keep its account, session and budgets, but not its fixed bodies.
+        start_alert_discord(st, &["101"], &lost, ok).await.abort();
+        let failure = failure.clone();
+        let router = axum::Router::new().fallback(move |uri: Uri| {
+            let (path, status, body) = *failure.lock().unwrap();
+            let answer = if uri.path() == path {
+                (StatusCode::from_u16(status).unwrap(), body).into_response()
+            } else if let Some(user) = uri.path().split('/').nth(4) {
+                Json(json!({"user":{"id":user},"roles":["7"]})).into_response()
+            } else {
+                let roles = json!([{"id":"7","permissions":"32"}]);
+                Json(json!({"id":"101","owner_id":"42","roles":roles})).into_response()
+            };
+            async move { answer }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        st.alert_origin = Some(format!("http://{}", listener.local_addr().unwrap()));
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() })
+    }
+
+    #[tokio::test]
+    async fn only_403_with_code_50001_marks_a_server_as_missing_bot_access() {
+        let (mut st, path) = test_dashboard_state();
+        let failure: DiscordFailure = Arc::new(Mutex::new(("", 0, "")));
+        let server = start_failing_discord(&mut st, &failure).await;
+        let session = require_session(&st, &own_headers()).unwrap();
+        let check = || {
+            let scopes = vec!["guild:101".to_string()];
+            verify_alert_servers(&st, &session, scopes, AlertQuery::Scoped, None)
+        };
+
+        for failing in ["/guilds/101", "/guilds/101/members/73"] {
+            for (status, body, _, message) in DISCORD_ERRORS {
+                *failure.lock().unwrap() = (failing, status, body);
+                let verified = check().await;
+                let case = format!("{failing} {status} {body}");
+                // The raw ID, without the prefix of the scope.
+                let marked = verified.bot_missing_access.contains("101");
+                assert_eq!(marked, message == CLAIM_ADD_BOT, "{case}");
+                assert!(verified.granted.is_empty(), "{case}");
+                // Only 404 is an answer about the user. All others stay open.
+                let open = verified.pending.contains("101");
+                assert_eq!(open, status != 404, "{case}");
+            }
+        }
+
+        // Nothing is remembered: the next check grants the right again.
+        *failure.lock().unwrap() = ("", 0, "");
+        let verified = check().await;
+        assert!(verified.bot_missing_access.is_empty());
+        assert!(verified.pending.is_empty());
+        assert_eq!(verified.granted.get("101").map(String::as_str), Some("73"));
+        server.abort();
+        drop(st);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn claim_names_missing_bot_access_and_keeps_other_errors_apart() {
+        let (mut st, path) = test_dashboard_state();
+        seed_ops_team(&st, "900");
+        join_ops(&st.store, TeamRole::Admin);
+        let failure: DiscordFailure = Arc::new(Mutex::new(("", 0, "")));
+        let server = start_failing_discord(&mut st, &failure).await;
+
+        for failing in ["/guilds/101", "/guilds/101/members/73"] {
+            for (status, body, expected, message) in DISCORD_ERRORS {
+                *failure.lock().unwrap() = (failing, status, body);
+                let guild = "101".to_string();
+                let (team, claim) = (Path("ops".to_string()), Json(ClaimBody { guild }));
+                let result = claim_guild(State(st.clone()), own_headers(), team, claim).await;
+                let (code, Json(answer)) = result.unwrap_err();
+                let case = format!("{failing} {status} {body}");
+                assert_eq!(code.as_u16(), expected, "{case}");
+                assert_eq!(answer["error"], message, "{case}");
+                assert!(st.store.team_for_guild("101").is_none(), "{case}");
+            }
+        }
+
+        // With the bot back on the server the same claim goes through.
+        *failure.lock().unwrap() = ("", 0, "");
+        assert_eq!(claim_for_ops(&st, "101").await, StatusCode::OK);
+        server.abort();
+        drop(st);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn stalled_403_body_ends_as_a_retryable_error() {
+        let router = axum::Router::new().fallback(|| async {
+            let body = futures_util::stream::pending::<Result<String, std::io::Error>>();
+            (StatusCode::FORBIDDEN, axum::body::Body::from_stream(body))
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let http = reqwest::Client::new();
+        let read = discord_get_url(&http, &url, "Bot test-only");
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), read)
+            .await
+            .expect("the read has its own limit");
+        assert!(matches!(result, Err(DiscordReadError::Unavailable)));
+        server.abort();
     }
 }
