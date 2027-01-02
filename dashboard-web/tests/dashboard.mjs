@@ -82,14 +82,14 @@ const ordinaryAlert = {...protectedAlert, id:"notice", title:"Notice", kind:"hea
 async function respond(route) {
   const request = route.request();
   const url = new URL(request.url());
+  // Recorded before any answer, so requests to other origins and for missing files count too.
+  if (/\/(assets\/theme-[^/]*|theme)\.js$/.test(url.pathname)) themeRequests.add(url.href);
   if (url.origin !== origin) return route.abort();
   const path = url.pathname;
   if (outage.delete(path)) return route.fulfill({status:503, json:{error:"unavailable"}});
   if (!path.startsWith("/api/")) {
     const file = resolve(root, "." + (request.resourceType() === "document" ? "/index.html" : path));
     assert.ok(file.startsWith(root + sep));
-    // Recorded before reading, so a request for a missing file counts too.
-    if (/^\/(assets\/theme-.*|theme)\.js$/.test(path)) themeRequests.add(path + url.search);
     const body = await readFile(file);
     const type = {".html":"text/html", ".js":"text/javascript", ".css":"text/css", ".svg":"image/svg+xml"}[extname(file)];
     if (extname(file) === ".js") assets.set(path, gzipSync(body).length);
@@ -927,6 +927,8 @@ try {
   await page.getByPlaceholder("Email",{exact:true}).waitFor();
   assert.equal(loggedIn, false);
   assert.deepEqual(errors,[]);
+  // No later view requested a theme script either.
+  assert.deepEqual([...themeRequests], []);
   console.log("Dashboard browser checks passed");
 } catch (error) {
   console.error("At",page.url(), "errors", errors.slice(0,4), "recent calls",calls.slice(-8));
