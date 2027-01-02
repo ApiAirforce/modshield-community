@@ -27,6 +27,7 @@ use std::cmp::Reverse;
 
 use airforce_modbot_core::cases::next_case_number;
 use airforce_modbot_core::link_filter::next_strike_count;
+use airforce_modbot_core::ticket_queue::TicketQueueState;
 use airforce_modbot_core::tickets::{SupportTicket, TicketStatus};
 use airforce_modbot_core::{
     guild_blob_key, level_for_xp, Case, CaseAction, ConfigStore, JailRecord, JailStore, LinkStrike,
@@ -76,7 +77,18 @@ const LEAD_MSGS: TableDefinition<&str, &str> = TableDefinition::new("lead_msgs")
 /// - `voice:{guild}:{YYYY-MM-DD}:{user}` → u64 seconds (Phase 2)
 const ACTIVITY: TableDefinition<&str, &str> = TableDefinition::new("activity");
 /// Dashboard / operator alerts (inbox). Keyed by alert id → [`Alert`] JSON.
+/// Versions that don't know [`TICKET_ALERTS`] show every row here to anyone whose
+/// session lists its scope. Write only through [`put_alert_in`], which keeps
+/// ticket warnings out, or change a row in place with [`set_alert_read_in`].
 const ALERTS: TableDefinition<&str, &str> = TableDefinition::new("alerts");
+/// Alerts of kind [`TICKET_ALERT_KIND`], keyed like [`ALERTS`]. After a rollback
+/// an older version on the same file never reads this table.
+const TICKET_ALERTS: TableDefinition<&str, &str> = TableDefinition::new("ticket_alerts");
+/// The kind the dashboard shows only after a live Discord check.
+const TICKET_ALERT_KIND: &str = "ticket_category_unconfirmed";
+/// CONFIG key with the number of [`ALERTS`] rows when none was a ticket warning.
+/// No older version deletes alerts, so a row one of them adds changes the number.
+const ALERTS_CHECKED_KEY: &str = "alerts_without_tickets";
 
 /// Config-blob key recording which storage-key scheme the DB uses (so the
 /// one-shot legacy→multi-guild migration runs at most once).
@@ -104,6 +116,137 @@ pub struct TgChat {
 const TG_CHAT_PREFIX: &str = "tgchat:";
 /// CONFIG-key prefix for the Slack workspace registry.
 const SLACK_TEAM_PREFIX: &str = "slackteam:";
+
+/// Write one alert to the table for its kind inside the caller's transaction. An
+/// id stays unique across both tables, and the later write wins.
+fn put_alert_in(
+    w: &redb::WriteTransaction,
+    cfg: &mut redb::Table<'_, &'static str, &'static str>,
+    alert: &Alert,
+) -> Result<(), String> {
+    let json = serde_json::to_string(alert).map_err(|e| e.to_string())?;
+    let mut alerts = w.open_table(ALERTS).map_err(|e| e.to_string())?;
+    let mut tickets = w.open_table(TICKET_ALERTS).map_err(|e| e.to_string())?;
+    let (to, from) = if alert.kind == TICKET_ALERT_KIND {
+        (&mut tickets, &mut alerts)
+    } else {
+        (&mut alerts, &mut tickets)
+    };
+    from.remove(alert.id.as_str()).map_err(|e| e.to_string())?;
+    to.insert(alert.id.as_str(), json.as_str())
+        .map_err(|e| e.to_string())?;
+    let rows = alerts.len().map_err(|e| e.to_string())?;
+    cfg.insert(ALERTS_CHECKED_KEY, rows.to_string().as_str())
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Set `read` in the stored JSON of one alert inside the caller's transaction. All
+/// other values keep their exact text, including those of fields this version
+/// doesn't know. Parsing them could round a number or fail on deep nesting. The
+/// row stays in its table, so the number of rows doesn't change either.
+fn set_alert_read_in(
+    rows: &mut redb::Table<'_, &'static str, &'static str>,
+    id: &str,
+) -> Result<(), String> {
+    let row: Option<std::collections::BTreeMap<String, Box<serde_json::value::RawValue>>> =
+        RedbStore::json_row_in(rows, id)?;
+    let mut row = row.ok_or_else(|| format!("alert {id} isn't stored as a JSON object"))?;
+    let read = serde_json::value::to_raw_value(&true).map_err(|e| e.to_string())?;
+    row.insert("read".into(), read);
+    let json = serde_json::to_string(&row).map_err(|e| e.to_string())?;
+    rows.insert(id, json.as_str()).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Move ticket warnings written by an older version out of [`ALERTS`], unchanged,
+/// inside the transaction that opens the store. Scans only if that table has
+/// gained rows since the last check. A row whose kind can't be read stays, no
+/// version can load it as an alert.
+fn move_ticket_alerts_in(w: &redb::WriteTransaction) -> Result<(), String> {
+    let mut cfg = w.open_table(CONFIG).map_err(|e| e.to_string())?;
+    let mut alerts = w.open_table(ALERTS).map_err(|e| e.to_string())?;
+    let mut tickets = w.open_table(TICKET_ALERTS).map_err(|e| e.to_string())?;
+    let checked = cfg
+        .get(ALERTS_CHECKED_KEY)
+        .map_err(|e| e.to_string())?
+        .and_then(|v| v.value().parse::<u64>().ok());
+    if checked == Some(alerts.len().map_err(|e| e.to_string())?) {
+        return Ok(());
+    }
+    let mut found: Vec<(String, String)> = Vec::new();
+    for row in alerts.iter().map_err(|e| e.to_string())? {
+        let (id, raw) = row.map_err(|e| e.to_string())?;
+        let alert = serde_json::from_str::<serde_json::Value>(raw.value());
+        if alert.is_ok_and(|a| a["kind"] == TICKET_ALERT_KIND) {
+            found.push((id.value().to_string(), raw.value().to_string()));
+        }
+    }
+    for (id, raw) in &found {
+        let differs = tickets
+            .insert(id.as_str(), raw.as_str())
+            .map_err(|e| e.to_string())?
+            .is_some_and(|old| old.value() != raw.as_str());
+        if differs {
+            return Err(format!(
+                "ticket alert {id} differs between the tables alerts and ticket_alerts"
+            ));
+        }
+        alerts.remove(id.as_str()).map_err(|e| e.to_string())?;
+    }
+    let rows = alerts.len().map_err(|e| e.to_string())?;
+    cfg.insert(ALERTS_CHECKED_KEY, rows.to_string().as_str())
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// What an acknowledgement decides on, read in the transaction that writes it. A
+/// selection before that has its own, older copy.
+pub(crate) struct AlertAccess {
+    pub(crate) account: Option<Account>,
+    /// The raw ids of all servers its teams show the account, with its role there.
+    pub(crate) roles: std::collections::HashMap<String, TeamRole>,
+    /// The session row. Its content belongs to the dashboard.
+    pub(crate) session: String,
+}
+
+/// The account of a session, its role on every server its teams show it, by raw
+/// id, and the session row.
+type SessionAccess = (Account, std::collections::HashMap<String, TeamRole>, String);
+
+/// The alerts [`RedbStore::select_unread`] found, and the scopes it searched.
+pub(crate) struct AckSelection {
+    pub(crate) scopes: std::collections::HashSet<String>,
+    pub(crate) alerts: Vec<AckCandidate>,
+}
+
+/// An alert as it was when it was selected. Its row is read again before it is
+/// written.
+pub(crate) struct AckCandidate {
+    pub(crate) id: String,
+    pub(crate) kind: String,
+    pub(crate) scope: String,
+}
+
+/// Why an alert was not acknowledged. Nothing was written in any of these cases.
+#[derive(Debug)]
+pub(crate) enum AckError {
+    /// The session behind the request is revoked, expired or not this account's.
+    SessionGone,
+    /// There is no such alert, or the session must not learn that there is one.
+    NotFound,
+    /// The session sees the alert but may not acknowledge it.
+    Denied,
+    /// Like `Denied`, but an unfinished check could still allow it.
+    Unverified,
+    Store(String),
+}
+
+impl From<String> for AckError {
+    fn from(e: String) -> Self {
+        Self::Store(e)
+    }
+}
 
 /// A Slack workspace the bot has seen (Events API).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -295,6 +438,25 @@ pub struct GuildClaim {
     pub claimed_unix: i64,
 }
 
+/// Why a guild was not claimed. Nothing was written in any of these cases.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ClaimError {
+    /// The session behind the request has ended, or its account is blocked.
+    SessionGone,
+    /// The team role or the verified Discord identity is no longer there, or the
+    /// Discord claim comes from an impersonated session.
+    Forbidden,
+    /// A team already holds this guild.
+    Taken,
+    Store(String),
+}
+
+impl From<String> for ClaimError {
+    fn from(e: String) -> Self {
+        Self::Store(e)
+    }
+}
+
 /// Inbox alert for operators or team members (Plan: notifications).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Alert {
@@ -408,10 +570,45 @@ pub struct XpGain {
     pub leveled_up: bool,
 }
 
+/// Outstanding attempts are counted independently. After a successful retry
+/// to the same parent, a subsequent GET can no longer identify which edit
+/// landed. There is also no attribution for incidents predating the journal.
+#[derive(Clone, Default, Deserialize, Serialize)]
+pub(crate) struct TicketEdits {
+    pub(crate) attempts: std::collections::BTreeMap<u64, u64>,
+    pub(crate) unknown: bool,
+}
+
+impl TicketEdits {
+    pub(crate) fn is_empty(&self) -> bool {
+        !self.unknown && self.attempts.is_empty()
+    }
+
+    pub(crate) fn begin(&mut self, target: u64) {
+        let n = self.attempts.entry(target).or_default();
+        *n = n.saturating_add(1);
+        self.unknown |= *n > 1;
+    }
+
+    pub(crate) fn confirmed(&mut self, target: u64) {
+        // This is the snapshot from BEFORE dispatch. The response accounts
+        // only for the current attempt. Even a single older edit can appear
+        // to have landed if a human moves the ticket independently.
+        self.unknown |= self.attempts.contains_key(&target);
+    }
+}
+
 /// The embedded store. Cheap to clone-share behind an `Arc`; `redb::Database`
 /// is `Send + Sync`.
 pub struct RedbStore {
     db: Database,
+    #[cfg(test)]
+    pub(crate) fail_next_commit: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    pub(crate) fail_next_journal_commit: std::sync::atomic::AtomicBool,
+    /// Written once by [`RedbStore::commit_between_reads`].
+    #[cfg(test)]
+    alert_between_reads: std::sync::Mutex<Option<Alert>>,
 }
 
 impl RedbStore {
@@ -435,12 +632,31 @@ impl RedbStore {
             w.open_table(LEADS).map_err(|e| e.to_string())?;
             w.open_table(LEAD_MSGS).map_err(|e| e.to_string())?;
         }
+        // On an error nothing is committed and there is no store to serve from.
+        move_ticket_alerts_in(&w)?;
         w.commit().map_err(|e| e.to_string())?;
-        Ok(Self { db })
+        Ok(Self {
+            db,
+            #[cfg(test)]
+            fail_next_commit: Default::default(),
+            #[cfg(test)]
+            fail_next_journal_commit: Default::default(),
+            #[cfg(test)]
+            alert_between_reads: Default::default(),
+        })
     }
 
     fn get_str(&self, table: TableDefinition<&str, &str>, key: &str) -> Option<String> {
         let r = self.db.begin_read().ok()?;
+        Self::get_str_in(&r, table, key)
+    }
+
+    /// [`Self::get_str`] inside the caller's read transaction.
+    fn get_str_in(
+        r: &redb::ReadTransaction,
+        table: TableDefinition<&str, &str>,
+        key: &str,
+    ) -> Option<String> {
         let t = r.open_table(table).ok()?;
         let v = t.get(key).ok()??;
         Some(v.value().to_string())
@@ -474,10 +690,18 @@ impl RedbStore {
         &self,
         table: TableDefinition<&str, &str>,
     ) -> Vec<T> {
-        let mut out = Vec::new();
         let Ok(r) = self.db.begin_read() else {
-            return out;
+            return Vec::new();
         };
+        Self::all_values_in(&r, table)
+    }
+
+    /// [`Self::all_values`] inside the caller's read transaction.
+    fn all_values_in<T: serde::de::DeserializeOwned>(
+        r: &redb::ReadTransaction,
+        table: TableDefinition<&str, &str>,
+    ) -> Vec<T> {
+        let mut out = Vec::new();
         let Ok(t) = r.open_table(table) else {
             return out;
         };
@@ -1421,11 +1645,28 @@ impl RedbStore {
 
     pub fn update_support_ticket(&self, ticket: &SupportTicket) -> Result<(), String> {
         let json = serde_json::to_string(ticket).map_err(|e| e.to_string())?;
-        self.put_str(
-            SUPPORT_TICKETS,
-            &format!("{}:{}", ticket.guild_id, ticket.id),
-            &json,
-        )
+        let key = format!("{}:{}", ticket.guild_id, ticket.id);
+        let w = self.db.begin_write().map_err(|e| e.to_string())?;
+        {
+            let mut tickets = w.open_table(SUPPORT_TICKETS).map_err(|e| e.to_string())?;
+            tickets
+                .insert(key.as_str(), json.as_str())
+                .map_err(|e| e.to_string())?;
+            if ticket.status == TicketStatus::Closed {
+                if let Ok(ch) = ticket.channel_id.trim().parse::<u64>() {
+                    let mut cfg = w.open_table(CONFIG).map_err(|e| e.to_string())?;
+                    // Dashboard closure is reversible. Only the permanent Discord
+                    // teardown can discard a live or unattributed edit.
+                    if Self::ticket_edits_in(&cfg, ch)?.is_empty() {
+                        cfg.remove(Self::moving_key(ch).as_str())
+                            .map_err(|e| e.to_string())?;
+                        cfg.remove(Self::incident_key(ch).as_str())
+                            .map_err(|e| e.to_string())?;
+                    }
+                }
+            }
+        }
+        w.commit().map_err(|e| e.to_string())
     }
 
     /// Mark ticket closed by Discord channel (idempotent if already closed / missing).
@@ -2788,28 +3029,142 @@ impl RedbStore {
         out
     }
 
-    /// Claim a guild into a team (writes `guild_team:` + `team_guild:` in one
-    /// txn). Exclusive: errors if the guild is already claimed (the compare and
-    /// the write are in the same transaction, so two racing claims can't both win).
+    /// Claim a guild into a team for `claim.claimed_by`. What the caller checked
+    /// can have changed since, so this transaction decides: the session at
+    /// `session_key` is live and belongs to that account, the account is active,
+    /// the Discord identity the live check confirmed is still linked, and the
+    /// account's team role may claim. An impersonated session also needs a
+    /// delegation that is still valid. Exclusive: of two racing claims only one
+    /// wins. A Discord claim is refused without a `discord_uid` and from any
+    /// impersonated session.
+    pub fn commit_guild_claim(
+        &self,
+        claim: &GuildClaim,
+        session_key: &str,
+        discord_uid: Option<&str>,
+        is_operator: impl Fn(&Account) -> bool,
+    ) -> Result<(), ClaimError> {
+        let account_id = claim.claimed_by.as_str();
+        let w = self.db.begin_write().map_err(|e| e.to_string())?;
+        // Only now: waiting for the transaction can outlast the session.
+        let now = chrono::Utc::now().timestamp();
+        {
+            let mut cfg = w.open_table(CONFIG).map_err(|e| e.to_string())?;
+            let session = cfg
+                .get(session_key)
+                .map_err(|e| e.to_string())?
+                .and_then(|v| serde_json::from_str::<serde_json::Value>(v.value()).ok())
+                .filter(|s| {
+                    s["account_id"] == account_id
+                        && s["expires_unix"].as_i64().is_some_and(|t| t > now)
+                })
+                .ok_or(ClaimError::SessionGone)?;
+            // A forced re-login doesn't end an impersonated session.
+            let impersonated = !session["impersonator_id"].is_null();
+            let accounts = w.open_table(ACCOUNTS).map_err(|e| e.to_string())?;
+            let account = accounts
+                .get(account_id)
+                .map_err(|e| e.to_string())?
+                .and_then(|v| serde_json::from_str::<Account>(v.value()).ok())
+                .filter(|a| !a.disabled && (impersonated || !a.operator.require_relogin))
+                .ok_or(ClaimError::SessionGone)?;
+            let members = w.open_table(TEAM_MEMBERS).map_err(|e| e.to_string())?;
+            if impersonated {
+                let actor_id = session["impersonator_id"].as_str().unwrap_or_default();
+                let actor = accounts
+                    .get(actor_id)
+                    .map_err(|e| e.to_string())?
+                    .and_then(|v| serde_json::from_str::<Account>(v.value()).ok())
+                    .filter(|a| !a.disabled && !a.operator.require_relogin)
+                    .ok_or(ClaimError::SessionGone)?;
+                let delegated = match session["impersonation_via"].as_str() {
+                    Some("operator") => is_operator(&actor),
+                    Some("team") => Self::owns_team_of(&members, actor_id, account_id)?,
+                    _ => false,
+                };
+                if !delegated || account.operator.block_impersonation || is_operator(&account) {
+                    return Err(ClaimError::SessionGone);
+                }
+            }
+            let linked = match discord_uid {
+                Some(uid) => account.has_identity("discord", uid),
+                None => claim.platform != "discord",
+            };
+            // The linked identity is the account's own. Nobody acting for the
+            // account may turn it into lasting access to a server.
+            let direct = claim.platform != "discord" || !impersonated;
+            let may_claim = members
+                .get(Self::team_member_key(&claim.team_id, account_id).as_str())
+                .map_err(|e| e.to_string())?
+                .and_then(|v| serde_json::from_str::<TeamMember>(v.value()).ok())
+                .is_some_and(|m| m.role.can_edit_guild());
+            if !direct || !linked || !may_claim {
+                return Err(ClaimError::Forbidden);
+            }
+            if !Self::claim_in(&mut cfg, claim)? {
+                return Err(ClaimError::Taken);
+            }
+        }
+        self.commit_checked(w)?;
+        Ok(())
+    }
+
+    /// Whether `actor_id` owns a team `account_id` is a member of, inside the
+    /// caller's transaction. An impersonated session doesn't record which team
+    /// allowed it, so every team that would allow it now counts.
+    fn owns_team_of(
+        members: &redb::Table<'_, &'static str, &'static str>,
+        actor_id: &str,
+        account_id: &str,
+    ) -> Result<bool, String> {
+        for row in members.iter().map_err(|e| e.to_string())? {
+            let (_, raw) = row.map_err(|e| e.to_string())?;
+            let Ok(m) = serde_json::from_str::<TeamMember>(raw.value()) else {
+                continue;
+            };
+            if m.account_id != actor_id || m.role != TeamRole::Owner {
+                continue;
+            }
+            let key = Self::team_member_key(&m.team_id, account_id);
+            if members
+                .get(key.as_str())
+                .map_err(|e| e.to_string())?
+                .and_then(|v| serde_json::from_str::<TeamMember>(v.value()).ok())
+                .is_some()
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Write `guild_team:` + `team_guild:` inside the caller's transaction.
+    /// Returns `false` (nothing written) if the guild is already claimed.
+    fn claim_in(
+        cfg: &mut redb::Table<'_, &'static str, &'static str>,
+        claim: &GuildClaim,
+    ) -> Result<bool, String> {
+        let key = Self::guild_team_key(&claim.guild);
+        if cfg.get(key.as_str()).map_err(|e| e.to_string())?.is_some() {
+            return Ok(false);
+        }
+        let json = serde_json::to_string(claim).map_err(|e| e.to_string())?;
+        cfg.insert(key.as_str(), json.as_str())
+            .map_err(|e| e.to_string())?;
+        let index = Self::team_guild_key(&claim.team_id, &claim.guild);
+        cfg.insert(index.as_str(), "").map_err(|e| e.to_string())?;
+        Ok(true)
+    }
+
+    /// A claim for fixtures. Checks only that the guild is free, not who claims it.
+    #[cfg(test)]
     pub fn claim_guild(&self, claim: &GuildClaim) -> Result<(), String> {
-        let cj = serde_json::to_string(claim).map_err(|e| e.to_string())?;
         let w = self.db.begin_write().map_err(|e| e.to_string())?;
         {
             let mut cfg = w.open_table(CONFIG).map_err(|e| e.to_string())?;
-            if cfg
-                .get(Self::guild_team_key(&claim.guild).as_str())
-                .map_err(|e| e.to_string())?
-                .is_some()
-            {
+            if !Self::claim_in(&mut cfg, claim)? {
                 return Err("that server is already claimed by a team".to_string());
             }
-            cfg.insert(Self::guild_team_key(&claim.guild).as_str(), cj.as_str())
-                .map_err(|e| e.to_string())?;
-            cfg.insert(
-                Self::team_guild_key(&claim.team_id, &claim.guild).as_str(),
-                "",
-            )
-            .map_err(|e| e.to_string())?;
         }
         w.commit().map_err(|e| e.to_string())
     }
@@ -3345,9 +3700,197 @@ impl RedbStore {
 
     // ── alerts (operator / account / guild inbox) ────────────────────────────
 
+    fn moving_key(channel: u64) -> String {
+        format!("ticket_pending_parents:{channel}")
+    }
+
+    /// The caller holds the channel lifecycle guard. Write the intent before
+    /// sending the PATCH, so cancellation or restart cannot forget a late edit.
+    /// No transaction spans the network request. Zero means no parent.
+    pub(crate) fn ticket_edits(&self, channel: u64) -> Result<TicketEdits, String> {
+        let r = self.db.begin_read().map_err(|e| e.to_string())?;
+        let cfg = r.open_table(CONFIG).map_err(|e| e.to_string())?;
+        Self::ticket_edits_in(&cfg, channel)
+    }
+
+    fn ticket_edits_in(
+        cfg: &impl ReadableTable<&'static str, &'static str>,
+        channel: u64,
+    ) -> Result<TicketEdits, String> {
+        let value = cfg
+            .get(Self::moving_key(channel).as_str())
+            .map_err(|e| e.to_string())?;
+        match value {
+            Some(raw) => serde_json::from_str(raw.value()).map_err(|e| e.to_string()),
+            None => {
+                let legacy = cfg
+                    .get(Self::incident_key(channel).as_str())
+                    .map_err(|e| e.to_string())?
+                    .is_some();
+                Ok(TicketEdits {
+                    unknown: legacy,
+                    ..Default::default()
+                })
+            }
+        }
+    }
+
+    pub(crate) fn save_ticket_edits(
+        &self,
+        channel: u64,
+        pending: &TicketEdits,
+    ) -> Result<(), String> {
+        let w = self.db.begin_write().map_err(|e| e.to_string())?;
+        {
+            let key = Self::moving_key(channel);
+            let mut cfg = w.open_table(CONFIG).map_err(|e| e.to_string())?;
+            // An empty journal accompanying an incident is distinct from a
+            // legacy marker with no journal. Preserve it until commit or close.
+            if pending.is_empty()
+                && cfg
+                    .get(Self::incident_key(channel).as_str())
+                    .map_err(|e| e.to_string())?
+                    .is_none()
+            {
+                cfg.remove(key.as_str()).map_err(|e| e.to_string())?;
+            } else {
+                let targets = serde_json::to_string(pending).map_err(|e| e.to_string())?;
+                cfg.insert(key.as_str(), targets.as_str())
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        #[cfg(test)]
+        if self
+            .fail_next_journal_commit
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err("injected journal commit failure".into());
+        }
+        w.commit().map_err(|e| e.to_string())
+    }
+
+    fn incident_key(channel: u64) -> String {
+        format!("ticket_reconciliation:{channel}")
+    }
+
+    pub(crate) fn ticket_alert_active(&self, channel: u64) -> bool {
+        self.get_str(CONFIG, &Self::incident_key(channel)).is_some()
+    }
+
+    /// The alert and suppression marker must survive a restart together.
+    /// Discord channel IDs are globally unique. Acknowledgement does not
+    /// resolve an incident, and a later incident gets a fresh alert ID.
+    pub(crate) fn push_ticket_alert(&self, channel: u64, alert: &Alert) -> Result<(), String> {
+        let w = self.db.begin_write().map_err(|e| e.to_string())?;
+        {
+            let key = Self::incident_key(channel);
+            let mut cfg = w.open_table(CONFIG).map_err(|e| e.to_string())?;
+            if cfg.get(key.as_str()).map_err(|e| e.to_string())?.is_some() {
+                return Ok(());
+            }
+            let journal = Self::moving_key(channel);
+            if cfg
+                .get(journal.as_str())
+                .map_err(|e| e.to_string())?
+                .is_none()
+            {
+                let empty =
+                    serde_json::to_string(&TicketEdits::default()).map_err(|e| e.to_string())?;
+                cfg.insert(journal.as_str(), empty.as_str())
+                    .map_err(|e| e.to_string())?;
+            }
+            put_alert_in(&w, &mut cfg, alert)?;
+            cfg.insert(key.as_str(), alert.id.as_str())
+                .map_err(|e| e.to_string())?;
+        }
+        self.commit_checked(w)
+    }
+
+    fn commit_checked(&self, w: redb::WriteTransaction) -> Result<(), String> {
+        #[cfg(test)]
+        if self
+            .fail_next_commit
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err("injected commit failure".into());
+        }
+        w.commit().map_err(|e| e.to_string())
+    }
+
+    /// Persist placement, returning whether the journal permitted clearing the
+    /// incident in the same commit. A later move cannot account for an earlier one.
+    /// A repair of the current status has no queue state to write.
+    pub(crate) fn confirm_ticket_placement(
+        &self,
+        channel: u64,
+        state: Option<&TicketQueueState>,
+        after_ack: Option<&TicketEdits>,
+    ) -> Result<bool, String> {
+        let cleared;
+        let w = self.db.begin_write().map_err(|e| e.to_string())?;
+        {
+            let mut cfg = w.open_table(CONFIG).map_err(|e| e.to_string())?;
+            if let Some(state) = state {
+                if state.channel_id != channel.to_string() {
+                    return Err("ticket channel mismatch".into());
+                }
+                let key = TicketQueueState::key(&state.guild_id, &state.channel_id);
+                let json = serde_json::to_string(state).map_err(|e| e.to_string())?;
+                cfg.insert(key.as_str(), json.as_str())
+                    .map_err(|e| e.to_string())?;
+            }
+            // The caller holds the channel lock. Only a matching PATCH receipt
+            // supplies the pre-dispatch journal. Never retire an attempt based
+            // on a read-back. Both records become durable in this commit.
+            if let Some(remaining) = after_ack {
+                let value = serde_json::to_string(remaining).map_err(|e| e.to_string())?;
+                cfg.insert(Self::moving_key(channel).as_str(), value.as_str())
+                    .map_err(|e| e.to_string())?;
+            }
+            cleared = state.is_none() || Self::ticket_edits_in(&cfg, channel)?.is_empty();
+            if cleared {
+                cfg.remove(Self::moving_key(channel).as_str())
+                    .map_err(|e| e.to_string())?;
+                cfg.remove(Self::incident_key(channel).as_str())
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        self.commit_checked(w)?;
+        Ok(cleared)
+    }
+
     pub fn push_alert(&self, alert: &Alert) -> Result<(), String> {
-        let j = serde_json::to_string(alert).map_err(|e| e.to_string())?;
-        self.put_str(ALERTS, &alert.id, &j)
+        let w = self.db.begin_write().map_err(|e| e.to_string())?;
+        {
+            let mut cfg = w.open_table(CONFIG).map_err(|e| e.to_string())?;
+            put_alert_in(&w, &mut cfg, alert)?;
+        }
+        w.commit().map_err(|e| e.to_string())
+    }
+
+    /// The alerts of both tables in id order, ticket warnings included. Callers
+    /// decide who may see those. One transaction covers both tables. Otherwise an
+    /// alert that changes tables in between would show up twice or not at all.
+    fn all_alerts(&self) -> Vec<Alert> {
+        let Ok(r) = self.db.begin_read() else {
+            return Vec::new();
+        };
+        let mut v = Self::all_values_in::<Alert>(&r, ALERTS);
+        #[cfg(test)]
+        self.commit_between_reads();
+        v.extend(Self::all_values_in::<Alert>(&r, TICKET_ALERTS));
+        v.sort_by(|a, b| a.id.cmp(&b.id));
+        v
+    }
+
+    /// Commit the alert a test has queued. `all_alerts` and `get_alert` call this
+    /// after their first table, while their read transaction is open.
+    #[cfg(test)]
+    fn commit_between_reads(&self) {
+        let queued = self.alert_between_reads.lock().unwrap().take();
+        if let Some(alert) = queued {
+            self.push_alert(&alert).unwrap();
+        }
     }
 
     /// Insert unless the same `dedupe_key` was written within `window_secs`.
@@ -3371,41 +3914,52 @@ impl RedbStore {
         Ok(true)
     }
 
+    #[cfg(test)]
     pub fn get_alert(&self, id: &str) -> Option<Alert> {
-        self.get_str(ALERTS, id)
+        // One transaction for both tables, as in `all_alerts`.
+        let r = self.db.begin_read().ok()?;
+        let ordinary = Self::get_str_in(&r, ALERTS, id);
+        self.commit_between_reads();
+        ordinary
+            .or_else(|| Self::get_str_in(&r, TICKET_ALERTS, id))
             .and_then(|s| serde_json::from_str(&s).ok())
     }
 
     /// All alerts newest-first (operator-wide dump / retention helpers).
     #[allow(dead_code)]
     pub fn list_alerts(&self, limit: usize) -> Vec<Alert> {
-        let mut v = self.all_values::<Alert>(ALERTS);
+        let mut v = self.all_alerts();
         v.sort_by_key(|x| Reverse(x.created_unix));
         v.truncate(limit.clamp(1, 500));
         v
     }
 
-    /// Alerts whose scope is in `scopes` (exact match).
-    pub fn list_alerts_for_scopes(&self, scopes: &[String], limit: usize) -> Vec<Alert> {
+    /// Return all candidates. Authorization must precede pagination so
+    /// hidden alerts cannot push visible rows off the page or leak counts.
+    pub(crate) fn scoped_alerts(&self, scopes: &[String]) -> Vec<Alert> {
         let set: std::collections::HashSet<&str> = scopes.iter().map(|s| s.as_str()).collect();
         let mut v: Vec<Alert> = self
-            .all_values::<Alert>(ALERTS)
+            .all_alerts()
             .into_iter()
             .filter(|a| set.contains(a.scope.as_str()))
             .collect();
-        v.sort_by_key(|x| Reverse(x.created_unix));
+        v.sort_by(|a, b| {
+            b.created_unix
+                .cmp(&a.created_unix)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        v
+    }
+
+    #[cfg(test)]
+    pub fn list_alerts_for_scopes(&self, scopes: &[String], limit: usize) -> Vec<Alert> {
+        let mut v = self.scoped_alerts(scopes);
         v.truncate(limit.clamp(1, 500));
         v
     }
 
-    pub fn count_unread_for_scopes(&self, scopes: &[String]) -> u32 {
-        let set: std::collections::HashSet<&str> = scopes.iter().map(|s| s.as_str()).collect();
-        self.all_values::<Alert>(ALERTS)
-            .into_iter()
-            .filter(|a| !a.read && set.contains(a.scope.as_str()))
-            .count() as u32
-    }
-
+    /// Not for requests, see [`Self::acknowledge_alert`].
+    #[cfg(test)]
     pub fn mark_alert_read(&self, id: &str, read: bool) -> Result<(), String> {
         let mut a = self
             .get_alert(id)
@@ -3414,17 +3968,375 @@ impl RedbStore {
         self.push_alert(&a)
     }
 
-    pub fn mark_scopes_read(&self, scopes: &[String]) -> Result<u32, String> {
+    /// No page limit: bulk acknowledgement also handles older alerts.
+    pub(crate) fn scoped_unread(&self, scopes: &[String]) -> Vec<Alert> {
+        let visible: std::collections::HashSet<_> = scopes.iter().collect();
+        self.all_alerts()
+            .into_iter()
+            .filter(|a| !a.read && visible.contains(&a.scope))
+            .collect()
+    }
+
+    /// [`Self::alert_access_in`] in a read transaction of its own.
+    #[cfg(test)]
+    pub fn alert_access_snapshot(
+        &self,
+        account_id: &str,
+    ) -> Result<(Option<Account>, std::collections::HashSet<String>), String> {
+        let r = self.db.begin_read().map_err(|e| e.to_string())?;
+        Self::alert_access_in(&r, account_id)
+    }
+
+    /// [`Self::account_roles_in`] for a request of the session at `key`, or `None`
+    /// if [`Self::alert_session_in`] refuses it in the same transaction. The last
+    /// part is the session row it has accepted, with the servers stored in it.
+    pub fn alert_session_snapshot(
+        &self,
+        key: &str,
+        account_id: &str,
+        actor: Option<&str>,
+        is_operator: impl Fn(&Account) -> bool,
+    ) -> Result<Option<SessionAccess>, String> {
+        let r = self.db.begin_read().map_err(|e| e.to_string())?;
+        let cfg = r.open_table(CONFIG).map_err(|e| e.to_string())?;
+        let teams = r.open_table(TEAMS).map_err(|e| e.to_string())?;
+        let members = r.open_table(TEAM_MEMBERS).map_err(|e| e.to_string())?;
+        let accounts = r.open_table(ACCOUNTS).map_err(|e| e.to_string())?;
+        if !Self::alert_session_in(
+            &cfg,
+            &accounts,
+            &members,
+            key,
+            account_id,
+            actor,
+            is_operator,
+        )? {
+            return Ok(None);
+        }
+        let row = cfg.get(key).map_err(|e| e.to_string())?;
+        let session = row.map(|v| v.value().to_string());
+        let (account, roles) =
+            Self::account_roles_in(&cfg, &teams, &members, &accounts, account_id)?;
+        Ok(account
+            .zip(session)
+            .map(|(account, session)| (account, roles, session)))
+    }
+
+    /// Whether the session at `key` is live, belongs to `expected` and was opened
+    /// by `actor`, if any, whose delegation is still valid. The rules are those of
+    /// [`Self::commit_guild_claim`], applied inside the caller's read or write
+    /// transaction. `is_operator` must not access the store.
+    fn alert_session_in(
+        cfg: &impl ReadableTable<&'static str, &'static str>,
+        accounts: &impl ReadableTable<&'static str, &'static str>,
+        members: &impl ReadableTable<&'static str, &'static str>,
+        key: &str,
+        expected: &str,
+        actor: Option<&str>,
+        is_operator: impl Fn(&Account) -> bool,
+    ) -> Result<bool, String> {
+        let now = chrono::Utc::now().timestamp();
+        let session: Option<serde_json::Value> = Self::json_row_in(cfg, key)?;
+        let session = session.filter(|s| {
+            s["account_id"] == expected
+                && s["impersonator_id"] == serde_json::json!(actor)
+                && s["expires_unix"].as_i64().is_some_and(|t| t > now)
+        });
+        let enabled = |id: &str| -> Result<Option<Account>, String> {
+            let account: Option<Account> = Self::json_row_in(accounts, id)?;
+            Ok(account.filter(|a| !a.disabled))
+        };
+        let (Some(session), Some(account)) = (session, enabled(expected)?) else {
+            return Ok(false);
+        };
+        // A forced re-login doesn't end an impersonated session.
+        let Some(actor_id) = actor else {
+            return Ok(!account.operator.require_relogin);
+        };
+        let Some(actor) = enabled(actor_id)?.filter(|a| !a.operator.require_relogin) else {
+            return Ok(false);
+        };
+        if account.operator.block_impersonation || is_operator(&account) {
+            return Ok(false);
+        }
+        let role = |team_id: &str, id: &str| -> Result<Option<TeamRole>, String> {
+            let key = Self::team_member_key(team_id, id);
+            let member: Option<TeamMember> = Self::json_row_in(members, &key)?;
+            Ok(member.map(|m| m.role))
+        };
+        match session["impersonation_via"].as_str() {
+            Some("operator") => Ok(is_operator(&actor)),
+            // The row doesn't say which team allowed it, so every team that
+            // would allow it now counts.
+            Some("team") => {
+                for team_id in Self::index_rests_in(cfg, &Self::acct_team_key(actor_id, ""))? {
+                    let owner = role(&team_id, actor_id)? == Some(TeamRole::Owner);
+                    if owner && role(&team_id, expected)?.is_some() {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// [`Self::account_roles_in`] without the roles.
+    #[cfg(test)]
+    fn alert_access_in(
+        r: &redb::ReadTransaction,
+        account_id: &str,
+    ) -> Result<(Option<Account>, std::collections::HashSet<String>), String> {
+        let cfg = r.open_table(CONFIG).map_err(|e| e.to_string())?;
+        let teams = r.open_table(TEAMS).map_err(|e| e.to_string())?;
+        let members = r.open_table(TEAM_MEMBERS).map_err(|e| e.to_string())?;
+        let accounts = r.open_table(ACCOUNTS).map_err(|e| e.to_string())?;
+        let (account, roles) =
+            Self::account_roles_in(&cfg, &teams, &members, &accounts, account_id)?;
+        Ok((account, roles.into_keys().collect()))
+    }
+
+    /// The account and its role on every server its teams show it now, by raw id
+    /// and on every platform. Both come from the tables of one transaction, so a
+    /// change meanwhile is in the whole result or not at all. An index row alone
+    /// grants nothing: the team, the membership and the claim it stands for must
+    /// exist. A failed read is an error, not a missing server.
+    fn account_roles_in(
+        cfg: &impl ReadableTable<&'static str, &'static str>,
+        teams: &impl ReadableTable<&'static str, &'static str>,
+        members: &impl ReadableTable<&'static str, &'static str>,
+        accounts: &impl ReadableTable<&'static str, &'static str>,
+        account_id: &str,
+    ) -> Result<(Option<Account>, std::collections::HashMap<String, TeamRole>), String> {
+        let raw = accounts.get(account_id).map_err(|e| e.to_string())?;
+        let account: Option<Account> = raw
+            .map(|v| serde_json::from_str(v.value()).map_err(|e| e.to_string()))
+            .transpose()?;
+        let mut roles = std::collections::HashMap::new();
+        for team_id in Self::index_rests_in(cfg, &Self::acct_team_key(account_id, ""))? {
+            let key = Self::team_member_key(&team_id, account_id);
+            let team: Option<Team> = Self::json_row_in(teams, &team_id)?;
+            let member: Option<TeamMember> = Self::json_row_in(members, &key)?;
+            let (Some(_), Some(member)) = (team, member) else {
+                continue;
+            };
+            for guild in Self::index_rests_in(cfg, &Self::team_guild_key(&team_id, ""))? {
+                let key = Self::guild_team_key(&guild);
+                let claim: Option<GuildClaim> = Self::json_row_in(cfg, &key)?;
+                if claim.is_some_and(|c| c.team_id == team_id) {
+                    roles.insert(guild, member.role);
+                }
+            }
+        }
+        Ok((account, roles))
+    }
+
+    /// What follows `prefix` in every key that starts with it. Reads only those rows.
+    fn index_rests_in(
+        t: &impl ReadableTable<&'static str, &'static str>,
+        prefix: &str,
+    ) -> Result<Vec<String>, String> {
+        let mut rests = Vec::new();
+        for row in t.range(prefix..).map_err(|e| e.to_string())? {
+            let (key, _) = row.map_err(|e| e.to_string())?;
+            let Some(rest) = key.value().strip_prefix(prefix) else {
+                break;
+            };
+            rests.push(rest.to_string());
+        }
+        Ok(rests)
+    }
+
+    /// One JSON row. `None` if it is missing or this version can't read it, for
+    /// example a role it doesn't know.
+    fn json_row_in<T: serde::de::DeserializeOwned>(
+        t: &impl ReadableTable<&'static str, &'static str>,
+        key: &str,
+    ) -> Result<Option<T>, String> {
+        let raw = t.get(key).map_err(|e| e.to_string())?;
+        Ok(raw.and_then(|v| serde_json::from_str(v.value()).ok()))
+    }
+
+    /// Not for requests: rights can change between its transactions. Those use
+    /// [`Self::acknowledge_alerts`].
+    #[cfg(test)]
+    pub fn mark_scopes_read(
+        &self,
+        scopes: &[String],
+        allowed: impl Fn(&Alert) -> bool,
+    ) -> Result<u32, String> {
         let set: std::collections::HashSet<&str> = scopes.iter().map(|s| s.as_str()).collect();
         let mut n = 0u32;
-        for mut a in self.all_values::<Alert>(ALERTS) {
-            if !a.read && set.contains(a.scope.as_str()) {
+        for mut a in self.all_alerts() {
+            if !a.read && set.contains(a.scope.as_str()) && allowed(&a) {
                 a.read = true;
                 self.push_alert(&a)?;
                 n += 1;
             }
         }
         Ok(n)
+    }
+
+    /// Acknowledge one alert for the session stored under `key`. That session, the
+    /// rights of its account and the alert are read in the transaction that
+    /// writes, so none of them can change before the commit. `check` decides on
+    /// this state alone. Neither callback may use the store.
+    pub(crate) fn acknowledge_alert(
+        &self,
+        id: &str,
+        key: &str,
+        account_id: &str,
+        actor: Option<&str>,
+        is_operator: impl Fn(&Account) -> bool,
+        check: impl FnOnce(&AlertAccess, &Alert) -> Result<(), AckError>,
+    ) -> Result<(), AckError> {
+        let w = self.db.begin_write().map_err(|e| e.to_string())?;
+        {
+            let cfg = w.open_table(CONFIG).map_err(|e| e.to_string())?;
+            let access = Self::ack_access_in(&w, &cfg, key, account_id, actor, is_operator)?;
+            let mut found = None;
+            for table in [ALERTS, TICKET_ALERTS] {
+                let rows = w.open_table(table).map_err(|e| e.to_string())?;
+                let row: Option<Alert> = Self::json_row_in(&rows, id)?;
+                found = found.or(row.map(|alert| (rows, alert)));
+            }
+            let (mut rows, alert) = found.ok_or(AckError::NotFound)?;
+            check(&access, &alert)?;
+            set_alert_read_in(&mut rows, id)?;
+        }
+        self.commit_checked(w).map_err(AckError::Store)
+    }
+
+    /// Select the unread alerts for [`Self::acknowledge_alerts`]. `scopes` names
+    /// those to search. Without `tickets` the table of the ticket warnings isn't
+    /// read at all. The search reads every other alert, so it must not hold up the
+    /// only writer. It allows nothing: the session, the rights and the alerts are
+    /// all checked again in the transaction that writes.
+    pub(crate) fn select_unread(
+        &self,
+        key: &str,
+        account_id: &str,
+        tickets: bool,
+        scopes: impl FnOnce(&AlertAccess) -> Result<std::collections::HashSet<String>, AckError>,
+    ) -> Result<AckSelection, AckError> {
+        let r = self.db.begin_read().map_err(|e| e.to_string())?;
+        let cfg = r.open_table(CONFIG).map_err(|e| e.to_string())?;
+        let teams = r.open_table(TEAMS).map_err(|e| e.to_string())?;
+        let members = r.open_table(TEAM_MEMBERS).map_err(|e| e.to_string())?;
+        let accounts = r.open_table(ACCOUNTS).map_err(|e| e.to_string())?;
+        let access = Self::access_rows_in(&cfg, &teams, &members, &accounts, key, account_id)?;
+        let scopes = scopes(&access)?;
+        let mut alerts = Vec::new();
+        let tickets = tickets.then_some(TICKET_ALERTS);
+        for table in std::iter::once(ALERTS).chain(tickets) {
+            let rows = r.open_table(table).map_err(|e| e.to_string())?;
+            for row in rows.iter().map_err(|e| e.to_string())? {
+                let (_, raw) = row.map_err(|e| e.to_string())?;
+                // No list shows a row this version can't read.
+                let Ok(alert) = serde_json::from_str::<Alert>(raw.value()) else {
+                    continue;
+                };
+                if !alert.read && scopes.contains(&alert.scope) {
+                    alerts.push(AckCandidate {
+                        id: alert.id,
+                        kind: alert.kind,
+                        scope: alert.scope,
+                    });
+                }
+            }
+        }
+        Ok(AckSelection { scopes, alerts })
+    }
+
+    /// [`Self::acknowledge_alert`] for an earlier selection. `decide` drops what
+    /// the session may not acknowledge now, before any of these alerts is read. A
+    /// row that is left is written only if it is still unread and has the kind and
+    /// scope `decide` allowed. This also runs for an empty selection. Returns the
+    /// number of alerts marked and the result of `decide`.
+    pub(crate) fn acknowledge_alerts<R>(
+        &self,
+        selection: &AckSelection,
+        key: &str,
+        account_id: &str,
+        actor: Option<&str>,
+        is_operator: impl Fn(&Account) -> bool,
+        decide: impl FnOnce(&AlertAccess, &mut Vec<&AckCandidate>) -> Result<R, AckError>,
+    ) -> Result<(usize, R), AckError> {
+        let w = self.db.begin_write().map_err(|e| e.to_string())?;
+        let marked = {
+            let cfg = w.open_table(CONFIG).map_err(|e| e.to_string())?;
+            let access = Self::ack_access_in(&w, &cfg, key, account_id, actor, is_operator)?;
+            let mut due: Vec<&AckCandidate> = selection.alerts.iter().collect();
+            let rights = decide(&access, &mut due)?;
+            let mut n = 0;
+            for (ticket, table) in [(false, ALERTS), (true, TICKET_ALERTS)] {
+                let mut rows = w.open_table(table).map_err(|e| e.to_string())?;
+                for c in &due {
+                    if (c.kind == TICKET_ALERT_KIND) != ticket {
+                        continue;
+                    }
+                    let row: Option<Alert> = Self::json_row_in(&rows, &c.id)?;
+                    let same = |a: &Alert| !a.read && a.scope == c.scope && a.kind == c.kind;
+                    if row.as_ref().is_some_and(same) {
+                        set_alert_read_in(&mut rows, &c.id)?;
+                        n += 1;
+                    }
+                }
+            }
+            (n, rights)
+        };
+        self.commit_checked(w)?;
+        Ok(marked)
+    }
+
+    /// Check the session of an acknowledgement and read what its account may
+    /// access, inside the caller's write transaction.
+    fn ack_access_in(
+        w: &redb::WriteTransaction,
+        cfg: &impl ReadableTable<&'static str, &'static str>,
+        key: &str,
+        account_id: &str,
+        actor: Option<&str>,
+        is_operator: impl Fn(&Account) -> bool,
+    ) -> Result<AlertAccess, AckError> {
+        let teams = w.open_table(TEAMS).map_err(|e| e.to_string())?;
+        let members = w.open_table(TEAM_MEMBERS).map_err(|e| e.to_string())?;
+        let accounts = w.open_table(ACCOUNTS).map_err(|e| e.to_string())?;
+        let live = Self::alert_session_in(
+            cfg,
+            &accounts,
+            &members,
+            key,
+            account_id,
+            actor,
+            is_operator,
+        )?;
+        if !live {
+            return Err(AckError::SessionGone);
+        }
+        Self::access_rows_in(cfg, &teams, &members, &accounts, key, account_id)
+    }
+
+    /// The rows behind [`AlertAccess`], from the tables of one transaction. This
+    /// doesn't check the session.
+    fn access_rows_in(
+        cfg: &impl ReadableTable<&'static str, &'static str>,
+        teams: &impl ReadableTable<&'static str, &'static str>,
+        members: &impl ReadableTable<&'static str, &'static str>,
+        accounts: &impl ReadableTable<&'static str, &'static str>,
+        key: &str,
+        account_id: &str,
+    ) -> Result<AlertAccess, AckError> {
+        let row = cfg.get(key).map_err(|e| e.to_string())?;
+        let session = row
+            .map(|v| v.value().to_string())
+            .ok_or(AckError::SessionGone)?;
+        let (account, roles) = Self::account_roles_in(cfg, teams, members, accounts, account_id)?;
+        Ok(AlertAccess {
+            account,
+            roles,
+            session,
+        })
     }
 
     /// Discord slash-command registration health for a guild.
@@ -3911,6 +4823,310 @@ mod tests {
     }
 
     #[test]
+    fn a_claim_checks_role_identity_account_and_session_as_it_writes() {
+        let ts = TempStore::new("claimcheck");
+        let s = &ts.store;
+        let now = chrono::Utc::now().timestamp();
+        let key = "dash_session:claimer";
+        let sign_in = |account: &str, expires: i64, actor: Option<&str>| {
+            let row = serde_json::json!({
+                "account_id": account,
+                "expires_unix": expires,
+                "impersonator_id": actor,
+                "impersonation_via": actor.map(|_| "team"),
+            });
+            s.set_config_blob(key, &row.to_string()).unwrap();
+        };
+        let admin = Account {
+            id: "admin".into(),
+            email: None,
+            email_verified: false,
+            password_hash: None,
+            display_name: "Admin".into(),
+            identities: vec![LinkedIdentity {
+                provider: "discord".into(),
+                provider_user_id: "42".into(),
+                username: None,
+            }],
+            created_unix: 1,
+            disabled: false,
+            ui_theme: None,
+            operator: Default::default(),
+        };
+        s.save_account(&admin).unwrap();
+        s.create_team("team01", "T", "owner", 1).unwrap();
+        let member = |role: TeamRole| TeamMember {
+            team_id: "team01".into(),
+            account_id: "admin".into(),
+            role,
+            added_unix: 2,
+            added_by: "owner".into(),
+        };
+        let claim = |guild: &str, platform: &str| GuildClaim {
+            guild: guild.into(),
+            team_id: "team01".into(),
+            name: "G".into(),
+            icon: None,
+            platform: platform.into(),
+            claimed_by: "admin".into(),
+            claimed_unix: now,
+        };
+        let server = claim("999123", "discord");
+        let attempt = |uid: Option<&str>| s.commit_guild_claim(&server, key, uid, |_| false);
+        let refused = |uid: Option<&str>, why: ClaimError| {
+            assert_eq!(attempt(uid), Err(why));
+            assert!(s.get_config_blob("guild_team:999123").is_none());
+            assert!(s.get_config_blob("team_guild:team01:999123").is_none());
+        };
+        sign_in("admin", now + 300, None);
+
+        // The role was enough when the request started and ends before the write.
+        for role in [TeamRole::Moderator, TeamRole::Viewer] {
+            s.add_member(&member(TeamRole::Admin)).unwrap();
+            s.set_member_role("team01", "admin", role).unwrap();
+            refused(Some("42"), ClaimError::Forbidden);
+        }
+        s.remove_member("team01", "admin").unwrap();
+        refused(Some("42"), ClaimError::Forbidden);
+
+        // A demotion that commits while the claim waits for its transaction.
+        s.add_member(&member(TeamRole::Admin)).unwrap();
+        let w = s.db.begin_write().unwrap();
+        {
+            let mut members = w.open_table(TEAM_MEMBERS).unwrap();
+            let row = RedbStore::team_member_key("team01", "admin");
+            let json = serde_json::to_string(&member(TeamRole::Moderator)).unwrap();
+            members.insert(row.as_str(), json.as_str()).unwrap();
+        }
+        let waited = std::thread::scope(|scope| {
+            let waiting = scope.spawn(|| attempt(Some("42")));
+            // Enough time for a claim that reads the role too early to read it.
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            w.commit().unwrap();
+            waiting.join().unwrap()
+        });
+        assert_eq!(waited, Err(ClaimError::Forbidden));
+        refused(Some("42"), ClaimError::Forbidden);
+        s.add_member(&member(TeamRole::Admin)).unwrap();
+
+        // Only the identity Discord confirmed counts, and only while it is linked.
+        refused(Some("43"), ClaimError::Forbidden);
+        refused(None, ClaimError::Forbidden);
+
+        for (disabled, require_relogin) in [(true, false), (false, true)] {
+            let mut blocked = admin.clone();
+            blocked.disabled = disabled;
+            blocked.operator.require_relogin = require_relogin;
+            s.save_account(&blocked).unwrap();
+            refused(Some("42"), ClaimError::SessionGone);
+        }
+        s.save_account(&admin).unwrap();
+
+        sign_in("admin", now - 1, None);
+        refused(Some("42"), ClaimError::SessionGone);
+        sign_in("owner", now + 300, None);
+        refused(Some("42"), ClaimError::SessionGone);
+        s.delete_config_blob(key).unwrap();
+        refused(Some("42"), ClaimError::SessionGone);
+
+        // With everything in place it goes through once. The other platforms
+        // need no Discord identity, and there an impersonated session may claim.
+        sign_in("admin", now + 300, None);
+        assert_eq!(attempt(Some("42")), Ok(()));
+        assert_eq!(attempt(Some("42")), Err(ClaimError::Taken));
+        let chat = claim("tg:-100500", "telegram");
+        assert_eq!(s.commit_guild_claim(&chat, key, None, |_| false), Ok(()));
+        let owner = Account {
+            id: "owner".into(),
+            display_name: "Owner".into(),
+            identities: Vec::new(),
+            ..admin.clone()
+        };
+        s.save_account(&owner).unwrap();
+        sign_in("admin", now + 300, Some("owner"));
+        let workspace = claim("slack:T1", "slack");
+        assert_eq!(
+            s.commit_guild_claim(&workspace, key, None, |_| false),
+            Ok(())
+        );
+        assert_eq!(s.team_for_guild("999123").unwrap().claimed_by, "admin");
+        assert_eq!(s.guilds_for_team("team01").len(), 3);
+    }
+
+    /// "admin" may claim for team01, which "owner" owns. "heir" is a viewer there,
+    /// "operator" is no member. Returns a Telegram claim made as "admin".
+    fn seed_delegated_claim(s: &RedbStore) -> GuildClaim {
+        for id in ["owner", "admin", "heir", "operator"] {
+            s.save_account(&Account {
+                id: id.into(),
+                email: None,
+                email_verified: false,
+                password_hash: None,
+                display_name: id.into(),
+                identities: vec![LinkedIdentity {
+                    provider: "discord".into(),
+                    provider_user_id: format!("uid-{id}"),
+                    username: None,
+                }],
+                created_unix: 1,
+                disabled: false,
+                ui_theme: None,
+                operator: Default::default(),
+            })
+            .unwrap();
+        }
+        s.create_team("team01", "T", "owner", 1).unwrap();
+        for (id, role) in [("admin", TeamRole::Admin), ("heir", TeamRole::Viewer)] {
+            s.add_member(&TeamMember {
+                team_id: "team01".into(),
+                account_id: id.into(),
+                role,
+                added_unix: 2,
+                added_by: "owner".into(),
+            })
+            .unwrap();
+        }
+        GuildClaim {
+            guild: "tg:-100500".into(),
+            team_id: "team01".into(),
+            name: "G".into(),
+            icon: None,
+            platform: "telegram".into(),
+            claimed_by: "admin".into(),
+            claimed_unix: 3,
+        }
+    }
+
+    /// A session of "admin", opened by `actor` as `via` ("team" or "operator").
+    fn put_delegated_session(s: &RedbStore, key: &str, actor: &str, via: &str, expires: i64) {
+        let row = serde_json::json!({
+            "account_id": "admin",
+            "expires_unix": expires,
+            "impersonator_id": actor,
+            "impersonation_via": via,
+        });
+        s.set_config_blob(key, &row.to_string()).unwrap();
+    }
+
+    #[test]
+    fn a_claim_by_an_impersonated_session_ends_with_the_rights_behind_it() {
+        let ts = TempStore::new("claimrights");
+        let s = &ts.store;
+        let expires = chrono::Utc::now().timestamp() + 300;
+        let key = "dash_session:delegated";
+        let claim = seed_delegated_claim(s);
+        let attempt = |guild: &str, is_operator: fn(&Account) -> bool| {
+            let chat = GuildClaim {
+                guild: guild.into(),
+                ..claim.clone()
+            };
+            s.commit_guild_claim(&chat, key, None, is_operator)
+        };
+        let refused = |why: &str| {
+            assert_eq!(
+                attempt("tg:-100500", |_| false),
+                Err(ClaimError::SessionGone),
+                "{why}"
+            );
+            assert!(s.get_config_blob("guild_team:tg:-100500").is_none());
+            assert!(s.get_config_blob("team_guild:team01:tg:-100500").is_none());
+        };
+
+        // The session row stays as the request found it. Only the ownership
+        // changes before the write, and "admin" may claim throughout.
+        for (actor, next, guild) in [("owner", "heir", "tg:-1"), ("heir", "admin", "tg:-2")] {
+            put_delegated_session(s, key, actor, "team", expires);
+            assert_eq!(attempt(guild, |_| false), Ok(()), "{actor} owns the team");
+            s.transfer_ownership("team01", next).unwrap();
+            let role = s.member_role("team01", "admin").unwrap();
+            assert!(role.can_edit_guild());
+            refused(actor);
+        }
+
+        // An operator needs no role in the team, only the operator rights.
+        put_delegated_session(s, key, "operator", "operator", expires);
+        assert_eq!(attempt("tg:-3", |a| a.id == "operator"), Ok(()));
+        refused("no longer an operator");
+    }
+
+    #[test]
+    fn a_discord_claim_needs_a_direct_session_as_it_writes() {
+        let ts = TempStore::new("claimdirect");
+        let s = &ts.store;
+        let expires = chrono::Utc::now().timestamp() + 300;
+        let key = "dash_session:delegated";
+        let seeded = seed_delegated_claim(s);
+        let attempt = |guild: &str, platform: &str, uid: Option<&str>| {
+            let claim = GuildClaim {
+                guild: guild.into(),
+                platform: platform.into(),
+                ..seeded.clone()
+            };
+            s.commit_guild_claim(&claim, key, uid, |a| a.id == "operator")
+        };
+        let server = || attempt("999123", "discord", Some("uid-admin"));
+
+        // Both delegations are valid: a chat and a workspace go through. Role and
+        // confirmed identity are there too, so only the actor is in the way.
+        for (actor, via, chat, workspace) in [
+            ("owner", "team", "tg:-1", "slack:T1"),
+            ("operator", "operator", "tg:-2", "slack:T2"),
+        ] {
+            put_delegated_session(s, key, actor, via, expires);
+            assert_eq!(server(), Err(ClaimError::Forbidden), "{via}");
+            assert!(s.get_config_blob("guild_team:999123").is_none());
+            assert!(s.get_config_blob("team_guild:team01:999123").is_none());
+            assert_eq!(attempt(chat, "telegram", None), Ok(()), "{via}");
+            assert_eq!(attempt(workspace, "slack", None), Ok(()), "{via}");
+        }
+
+        let direct = serde_json::json!({"account_id": "admin", "expires_unix": expires});
+        s.set_config_blob(key, &direct.to_string()).unwrap();
+        assert_eq!(server(), Ok(()));
+        assert_eq!(s.team_for_guild("999123").unwrap().claimed_by, "admin");
+    }
+
+    #[test]
+    fn a_claim_by_an_impersonated_session_ends_with_session_role_or_account() {
+        let ts = TempStore::new("claimactor");
+        let s = &ts.store;
+        let now = chrono::Utc::now().timestamp();
+        let key = "dash_session:delegated";
+        let chat = seed_delegated_claim(s);
+        let sign_in = |expires: i64| put_delegated_session(s, key, "owner", "team", expires);
+        let attempt = || s.commit_guild_claim(&chat, key, None, |_| false);
+        let refused = |why: ClaimError| {
+            assert_eq!(attempt(), Err(why));
+            assert!(s.get_config_blob("guild_team:tg:-100500").is_none());
+            assert!(s.get_config_blob("team_guild:team01:tg:-100500").is_none());
+        };
+
+        sign_in(now - 1);
+        refused(ClaimError::SessionGone);
+        sign_in(now + 300);
+        s.delete_config_blob(key).unwrap();
+        refused(ClaimError::SessionGone);
+
+        sign_in(now + 300);
+        s.set_member_role("team01", "admin", TeamRole::Viewer)
+            .unwrap();
+        refused(ClaimError::Forbidden);
+        s.set_member_role("team01", "admin", TeamRole::Admin)
+            .unwrap();
+
+        let mut blocked = s.get_account("admin").unwrap();
+        blocked.disabled = true;
+        s.save_account(&blocked).unwrap();
+        refused(ClaimError::SessionGone);
+
+        // A forced re-login of the account is for its own sessions only.
+        blocked.disabled = false;
+        blocked.operator.require_relogin = true;
+        s.save_account(&blocked).unwrap();
+        assert_eq!(attempt(), Ok(()));
+    }
+
+    #[test]
     fn operator_enumeration_lists_accounts_teams_and_live_claims() {
         let ts = TempStore::new("adminlist");
         let s = &ts.store;
@@ -4302,5 +5518,518 @@ mod tests {
         let hsum = s.summarize_community_activity("g1", now, 7, 10);
         assert_eq!(hsum.top_helpers[0].user_id, "helper");
         assert_eq!(hsum.top_helpers[0].count, 2);
+    }
+
+    // ── ticket warnings and older versions on the same file ──────────────────
+
+    /// The alert paths of versions without TICKET_ALERTS. They read and mark every
+    /// row of ALERTS by scope alone. Opening the file like this moves nothing.
+    struct OldVersion(Database);
+    impl OldVersion {
+        fn open(path: &str) -> Self {
+            Self(Database::create(path).unwrap())
+        }
+
+        fn put(&self, table: TableDefinition<&str, &str>, key: &str, value: &str) {
+            let w = self.0.begin_write().unwrap();
+            {
+                let mut t = w.open_table(table).unwrap();
+                t.insert(key, value).unwrap();
+            }
+            w.commit().unwrap();
+        }
+
+        fn push(&self, alert: &Alert) {
+            self.put(ALERTS, &alert.id, &serde_json::to_string(alert).unwrap());
+        }
+
+        fn listed(&self, scopes: &[String]) -> Vec<Alert> {
+            let r = self.0.begin_read().unwrap();
+            let t = r.open_table(ALERTS).unwrap();
+            let rows = t.iter().unwrap().flatten();
+            rows.filter_map(|(_, raw)| serde_json::from_str::<Alert>(raw.value()).ok())
+                .filter(|a| scopes.contains(&a.scope))
+                .collect()
+        }
+
+        /// The bulk acknowledgement. Returns the number it reports.
+        fn read_all(&self, scopes: &[String]) -> usize {
+            let mut unread = self.listed(scopes);
+            unread.retain(|a| !a.read);
+            for a in &mut unread {
+                a.read = true;
+                self.push(a);
+            }
+            unread.len()
+        }
+    }
+
+    /// An unread alert for server 100.
+    fn alert(id: &str, kind: &str, created_unix: i64) -> Alert {
+        Alert {
+            id: id.into(),
+            created_unix,
+            scope: "guild:100".into(),
+            severity: "warn".into(),
+            kind: kind.into(),
+            title: "Placement".into(),
+            body: String::new(),
+            href: String::new(),
+            read: false,
+            meta: serde_json::Value::Null,
+        }
+    }
+
+    fn ids(alerts: &[Alert]) -> Vec<&str> {
+        alerts.iter().map(|a| a.id.as_str()).collect()
+    }
+
+    /// The path of a database that a test opens more than once.
+    fn alert_db(tag: &str) -> String {
+        let name = format!("modbot-{tag}-{}.redb", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        let _ = std::fs::remove_file(&path);
+        path.to_str().unwrap().to_string()
+    }
+
+    #[test]
+    fn older_version_on_the_same_file_never_reads_a_ticket_warning() {
+        let path = alert_db("alerts-rollback");
+        // The scopes cached in a session. The old version checks nothing else,
+        // even if the user lost access to the server in the meantime.
+        let cached = ["guild:100".to_string()];
+        let warning = |n: i64| alert(&format!("w{n}"), TICKET_ALERT_KIND, n);
+        let notice = |n: i64| alert(&format!("n{n}"), "notice", n);
+
+        // A build that still kept warnings in ALERTS, with an open incident.
+        let old = OldVersion::open(&path);
+        old.push(&warning(1));
+        old.push(&notice(1));
+        old.put(CONFIG, &RedbStore::incident_key(77), "w1");
+        drop(old);
+
+        let s = RedbStore::open(&path).unwrap();
+        assert_eq!(ids(&s.scoped_alerts(&cached)), ["n1", "w1"]);
+        // The incident stays open, so it doesn't get a second warning.
+        s.push_ticket_alert(77, &warning(9)).unwrap();
+        assert!(s.get_alert("w9").is_none());
+        // New warnings on every path, then updates of a moved and a new one.
+        s.push_ticket_alert(78, &warning(2)).unwrap();
+        s.push_alert(&warning(3)).unwrap();
+        assert!(s.push_alert_deduped(&warning(4), "k", 60).unwrap());
+        assert!(!s.push_alert_deduped(&warning(5), "k", 60).unwrap());
+        s.push_alert(&notice(2)).unwrap();
+        s.mark_alert_read("w1", true).unwrap();
+        s.mark_alert_read("w2", true).unwrap();
+        s.mark_alert_read("w2", false).unwrap();
+        let unread = s.scoped_unread(&cached);
+        assert_eq!(ids(&unread), ["n1", "n2", "w2", "w3", "w4"]);
+        drop(s);
+
+        // After the rollback its list, count and bulk action get ordinary
+        // alerts only. A build like the first one could add a warning again.
+        let old = OldVersion::open(&path);
+        assert_eq!(ids(&old.listed(&cached)), ["n1", "n2"]);
+        assert_eq!(old.read_all(&cached), 2);
+        old.push(&notice(3));
+        old.push(&warning(6));
+        drop(old);
+
+        // Nothing got lost or acknowledged, and the added warning moved too.
+        let s = RedbStore::open(&path).unwrap();
+        let unread = s.scoped_unread(&cached);
+        assert_eq!(ids(&unread), ["n3", "w2", "w3", "w4", "w6"]);
+        assert!(s.get_alert("w1").unwrap().read);
+        let ordinary = |a: &Alert| a.kind != TICKET_ALERT_KIND;
+        assert_eq!(s.mark_scopes_read(&cached, ordinary).unwrap(), 1);
+        assert_eq!(s.mark_scopes_read(&cached, |_| true).unwrap(), 4);
+        assert!(s.scoped_unread(&cached).is_empty());
+        drop(s);
+        let old = OldVersion::open(&path);
+        assert_eq!(ids(&old.listed(&cached)), ["n1", "n2", "n3"]);
+        drop(old);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn ticket_warnings_move_unchanged_and_restarts_need_no_scan() {
+        let path = alert_db("alerts-move");
+        // `later` stands for a field this version doesn't know. Parsed as a Value,
+        // `large` would lose digits and `nested` would fail.
+        let row = |id: &str, kind: &str, later: &str| {
+            format!(
+                r#"{{"id":"{id}","created_unix":1,"scope":"guild:100","severity":"warn","kind":"{kind}","title":"T","later":{later}}}"#
+            )
+        };
+        let large = r#"[1,null,{"x":18446744073709551617}]"#;
+        let nested = "[".repeat(200) + &"]".repeat(200);
+        assert!(serde_json::from_str::<serde_json::Value>(&nested).is_err());
+        let w1 = row("w1", TICKET_ALERT_KIND, large);
+        let w2 = row("w2", TICKET_ALERT_KIND, large);
+        let n1 = row("n1", "notice", large);
+        let deep = row("deep", "notice", &nested);
+        // No version can load this one as an alert.
+        let broken = "{".to_string();
+        let old = OldVersion::open(&path);
+        for (table, id, raw) in [
+            (ALERTS, "w1", &w1),
+            (ALERTS, "w2", &w2),
+            // An identical copy is no conflict.
+            (TICKET_ALERTS, "w2", &w2),
+            (ALERTS, "n1", &n1),
+            (ALERTS, "deep", &deep),
+            (ALERTS, "broken", &broken),
+        ] {
+            old.put(table, id, raw);
+        }
+        drop(old);
+
+        // A start skips the scan while the stored number matches the rows.
+        let rows = |s: &RedbStore| s.config_pairs_in_table(ALERTS, "").len().to_string();
+        for _ in 0..2 {
+            let s = RedbStore::open(&path).unwrap();
+            for (id, raw) in [("w1", &w1), ("w2", &w2)] {
+                assert_eq!(s.get_str(TICKET_ALERTS, id).as_ref(), Some(raw));
+                assert!(s.get_str(ALERTS, id).is_none());
+            }
+            assert_eq!(s.get_str(ALERTS, "n1").as_ref(), Some(&n1));
+            assert_eq!(s.get_str(ALERTS, "deep").as_ref(), Some(&deep));
+            assert_eq!(s.get_str(ALERTS, "broken").as_ref(), Some(&broken));
+            assert_eq!(rows(&s), "3");
+            assert_eq!(s.get_str(CONFIG, ALERTS_CHECKED_KEY), Some(rows(&s)));
+        }
+
+        // Acknowledging, alone or in bulk, changes nothing in a row but `read`.
+        let s = RedbStore::open(&path).unwrap();
+        let account: Account = serde_json::from_str(r#"{"id":"a"}"#).unwrap();
+        s.save_account(&account).unwrap();
+        let key = "dash_session:own";
+        let session = format!(r#"{{"account_id":"a","expires_unix":{}}}"#, i64::MAX);
+        s.put_str(CONFIG, key, &session).unwrap();
+        let all = [("w1", &w1), ("w2", &w2), ("n1", &n1), ("deep", &deep)];
+        let table = |id: &str| match id {
+            "n1" | "deep" => ALERTS,
+            _ => TICKET_ALERTS,
+        };
+        // The stored text of each field.
+        let texts = |raw: &str| {
+            let fields: std::collections::BTreeMap<String, Box<serde_json::value::RawValue>> =
+                serde_json::from_str(raw).unwrap();
+            let texts = fields.into_iter().map(|(k, v)| (k, v.get().to_string()));
+            texts.collect::<std::collections::BTreeMap<_, _>>()
+        };
+        let assert_only_read_changed = |step: &str| {
+            for (id, raw) in all {
+                let stored = s.get_str(table(id), id).unwrap();
+                let mut expected = texts(raw);
+                expected.insert("read".into(), "true".into());
+                assert_eq!(texts(&stored), expected, "{step} {id}");
+            }
+            assert_eq!(rows(&s), "3", "{step}");
+            assert_eq!(s.get_str(CONFIG, ALERTS_CHECKED_KEY), Some(rows(&s)));
+        };
+        for (id, _) in all {
+            let done = s.acknowledge_alert(id, key, "a", None, |_| false, |_, _| Ok(()));
+            done.unwrap();
+        }
+        assert_only_read_changed("single");
+        for (id, raw) in all {
+            s.put_str(table(id), id, raw).unwrap();
+        }
+        let scopes = std::collections::HashSet::from(["guild:100".to_string()]);
+        let selection = s.select_unread(key, "a", true, |_| Ok(scopes)).unwrap();
+        let marked = s.acknowledge_alerts(&selection, key, "a", None, |_| false, |_, _| Ok(()));
+        assert_eq!(marked.unwrap().0, 4);
+        assert_only_read_changed("bulk");
+
+        // Each write keeps the number current.
+        s.push_alert(&alert("n2", "notice", 2)).unwrap();
+        let warning = alert("w3", TICKET_ALERT_KIND, 3);
+        s.push_ticket_alert(77, &warning).unwrap();
+        s.mark_alert_read("w3", true).unwrap();
+        assert_eq!(rows(&s), "4");
+        assert_eq!(s.get_str(CONFIG, ALERTS_CHECKED_KEY), Some(rows(&s)));
+        drop(s);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn conflicting_ticket_warning_keeps_the_store_closed_and_the_file_unchanged() {
+        let path = alert_db("alerts-conflict");
+        let scopes = ["guild:100".to_string()];
+        let mut other = alert("w2", TICKET_ALERT_KIND, 2);
+        let old = OldVersion::open(&path);
+        old.push(&alert("w1", TICKET_ALERT_KIND, 1));
+        old.push(&other);
+        other.read = true;
+        let json = serde_json::to_string(&other).unwrap();
+        old.put(TICKET_ALERTS, "w2", &json);
+        drop(old);
+
+        for _ in 0..2 {
+            assert!(RedbStore::open(&path).is_err());
+        }
+        // w1 has no conflict and comes first, but it wasn't moved on its own.
+        let old = OldVersion::open(&path);
+        assert_eq!(ids(&old.listed(&scopes)), ["w1", "w2"]);
+        old.push(&other);
+        drop(old);
+
+        // With the conflict resolved both move.
+        let s = RedbStore::open(&path).unwrap();
+        assert_eq!(ids(&s.scoped_alerts(&scopes)), ["w2", "w1"]);
+        assert!(s.get_str(ALERTS, "w1").is_none() && s.get_str(ALERTS, "w2").is_none());
+        drop(s);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn alert_id_stays_unique_across_both_tables() {
+        let ts = TempStore::new("alertid");
+        let s = &ts.store;
+        for kind in ["notice", TICKET_ALERT_KIND, "notice"] {
+            s.push_alert(&alert("a1", kind, 1)).unwrap();
+            assert_eq!(s.get_alert("a1").unwrap().kind, kind);
+            assert_eq!(s.list_alerts(10).len(), 1);
+        }
+    }
+
+    /// Account "a" owns team "own" and is a viewer in team "ops" of account "b".
+    /// Team "other" with server 300 is none of its business.
+    fn seed_alert_access(s: &RedbStore) {
+        let account: Account = serde_json::from_str(r#"{"id":"a"}"#).unwrap();
+        s.save_account(&account).unwrap();
+        for (team, owner) in [("own", "a"), ("ops", "b"), ("other", "b")] {
+            s.create_team(team, "Team", owner, 1).unwrap();
+        }
+        s.add_member(&TeamMember {
+            team_id: "ops".into(),
+            account_id: "a".into(),
+            role: TeamRole::Viewer,
+            added_unix: 2,
+            added_by: "b".into(),
+        })
+        .unwrap();
+        for (team, owner, guild) in [
+            ("own", "a", "100"),
+            ("ops", "b", "slack:T1"),
+            ("ops", "b", "tg:-5"),
+            ("other", "b", "300"),
+        ] {
+            s.claim_guild(&GuildClaim {
+                guild: guild.into(),
+                team_id: team.into(),
+                name: "Server".into(),
+                icon: None,
+                platform: String::new(),
+                claimed_by: owner.into(),
+                claimed_unix: 3,
+            })
+            .unwrap();
+        }
+    }
+
+    /// The servers in the snapshot of account "a", sorted.
+    fn alert_guilds(s: &RedbStore) -> Vec<String> {
+        let (_, guilds) = s.alert_access_snapshot("a").unwrap();
+        let mut guilds: Vec<String> = guilds.into_iter().collect();
+        guilds.sort();
+        guilds
+    }
+
+    #[test]
+    fn alert_access_covers_all_teams_roles_and_platforms() {
+        let ts = TempStore::new("alertaccess");
+        let s = &ts.store;
+        seed_alert_access(s);
+        for role in [TeamRole::Viewer, TeamRole::Moderator, TeamRole::Admin] {
+            s.set_member_role("ops", "a", role).unwrap();
+            assert_eq!(alert_guilds(s), ["100", "slack:T1", "tg:-5"], "{role:?}");
+        }
+        let (account, _) = s.alert_access_snapshot("a").unwrap();
+        assert_eq!(account.unwrap().id, "a");
+        let (account, guilds) = s.alert_access_snapshot("nobody").unwrap();
+        assert!(account.is_none() && guilds.is_empty());
+
+        // A damaged account is an error, not an unknown one.
+        s.put_str(ACCOUNTS, "a", "{").unwrap();
+        assert!(s.alert_access_snapshot("a").is_err());
+    }
+
+    #[test]
+    fn alert_access_ignores_index_rows_that_outlived_their_team_or_claim() {
+        let ts = TempStore::new("alertaccessindex");
+        let s = &ts.store;
+        seed_alert_access(s);
+        let servers = ["100", "slack:T1", "tg:-5"];
+        // "a" isn't in "other", and server 300 isn't claimed by "own".
+        let key = RedbStore::acct_team_key("a", "other");
+        s.put_str(CONFIG, &key, "owner").unwrap();
+        let key = RedbStore::team_guild_key("own", "300");
+        s.put_str(CONFIG, &key, "").unwrap();
+        assert_eq!(alert_guilds(s), servers);
+        // A role from a newer version grants nothing either.
+        let member = r#"{"team_id":"other","account_id":"a","role":"later"}"#;
+        let key = RedbStore::team_member_key("other", "a");
+        s.put_str(TEAM_MEMBERS, &key, member).unwrap();
+        assert_eq!(alert_guilds(s), servers);
+        // Membership and claims of "ops" are still there, the team isn't.
+        s.del_key(TEAMS, "ops").unwrap();
+        assert_eq!(alert_guilds(s), ["100"]);
+    }
+
+    #[test]
+    fn alert_session_needs_its_row_its_actor_and_a_valid_delegation() {
+        let ts = TempStore::new("alertsession");
+        let s = &ts.store;
+        let now = chrono::Utc::now().timestamp();
+        let key = "dash_session:delegated";
+        let claim = seed_delegated_claim(s);
+        s.claim_guild(&claim).unwrap();
+        let live = |actor: Option<&str>, is_operator: fn(&Account) -> bool| {
+            let found = s.alert_session_snapshot(key, "admin", actor, is_operator);
+            found.unwrap().is_some()
+        };
+        let sign_in = |actor: &str, via: &str| put_delegated_session(s, key, actor, via, now + 300);
+        let own_until = |expires: i64| {
+            let row = serde_json::json!({ "account_id": "admin", "expires_unix": expires });
+            s.set_config_blob(key, &row.to_string()).unwrap();
+        };
+        let (owner, heir, operator) = (Some("owner"), Some("heir"), Some("operator"));
+
+        // The row names the account and the actor of the request, or it is the
+        // row of another one.
+        own_until(now + 300);
+        let own = s.alert_session_snapshot(key, "admin", None, |_| false);
+        let (account, roles, row) = own.unwrap().unwrap();
+        assert_eq!(account.id, "admin");
+        assert_eq!(roles.get(&claim.guild), Some(&TeamRole::Admin));
+        assert_eq!(s.get_config_blob(key), Some(row));
+        // A demotion keeps the server and the session, with the lower role.
+        for role in [TeamRole::Moderator, TeamRole::Viewer] {
+            s.set_member_role("team01", "admin", role).unwrap();
+            let own = s.alert_session_snapshot(key, "admin", None, |_| false);
+            let (_, roles, _) = own.unwrap().unwrap();
+            assert_eq!(roles.get(&claim.guild), Some(&role));
+        }
+        assert!(!live(owner, |_| false));
+        let other = s.alert_session_snapshot(key, "heir", None, |_| false);
+        assert!(other.unwrap().is_none());
+        sign_in("owner", "team");
+        assert!(live(owner, |_| false));
+        assert!(!live(None, |_| false) && !live(heir, |_| false));
+
+        // A writer gets the same answer from its own tables.
+        let w = s.db.begin_write().unwrap();
+        {
+            let cfg = w.open_table(CONFIG).unwrap();
+            let accounts = w.open_table(ACCOUNTS).unwrap();
+            let mut members = w.open_table(TEAM_MEMBERS).unwrap();
+            let check = |members: &redb::Table<'_, &'static str, &'static str>| {
+                let none = |_: &Account| false;
+                RedbStore::alert_session_in(&cfg, &accounts, members, key, "admin", owner, none)
+            };
+            assert_eq!(check(&members), Ok(true));
+            let row = RedbStore::team_member_key("team01", "owner");
+            members.remove(row.as_str()).unwrap();
+            assert_eq!(check(&members), Ok(false));
+        }
+        drop(w);
+
+        // The delegation is still there, but one of the two accounts is blocked.
+        // A forced re-login of the target ends only sessions of its own.
+        assert!(live(owner, |_| false));
+        assert!(!live(owner, |a| a.id == "admin"), "target is an operator");
+        for (id, disabled, require_relogin, block_impersonation) in [
+            ("owner", true, false, false),
+            ("owner", false, true, false),
+            ("admin", true, false, false),
+            ("admin", false, true, false),
+            ("admin", false, false, true),
+        ] {
+            let account = s.get_account(id).unwrap();
+            let mut blocked = account.clone();
+            blocked.disabled = disabled;
+            blocked.operator.require_relogin = require_relogin;
+            blocked.operator.block_impersonation = block_impersonation;
+            s.save_account(&blocked).unwrap();
+            let relogin_of_target = id == "admin" && require_relogin;
+            assert_eq!(live(owner, |_| false), relogin_of_target, "{id}");
+            if relogin_of_target {
+                own_until(now + 300);
+                assert!(!live(None, |_| false));
+                sign_in("owner", "team");
+            }
+            s.save_account(&account).unwrap();
+        }
+
+        // The row stays, but the delegation ends with the ownership or with the
+        // membership of the target.
+        s.transfer_ownership("team01", "heir").unwrap();
+        assert!(!live(owner, |_| false));
+        sign_in("heir", "team");
+        assert!(live(heir, |_| false));
+        s.remove_member("team01", "admin").unwrap();
+        assert!(!live(heir, |_| false));
+
+        sign_in("operator", "operator");
+        assert!(live(operator, |a| a.id == "operator"));
+        assert!(!live(operator, |_| false));
+
+        // An own session ends with its time or its row.
+        own_until(now - 1);
+        assert!(!live(None, |_| false));
+        own_until(now + 300);
+        assert!(live(None, |_| false));
+        s.delete_config_blob(key).unwrap();
+        assert!(!live(None, |_| false));
+    }
+
+    #[test]
+    fn alert_access_takes_account_teams_and_claims_from_one_moment() {
+        let ts = TempStore::new("alertaccesssnapshot");
+        let s = &ts.store;
+        seed_alert_access(s);
+        let before = s.db.begin_read().unwrap();
+        s.remove_member("ops", "a").unwrap();
+        s.unclaim_guild("own", "100").unwrap();
+        let mut account = s.get_account("a").unwrap();
+        account.disabled = true;
+        s.save_account(&account).unwrap();
+
+        // A read that began before the three changes sees none of them.
+        let (account, guilds) = RedbStore::alert_access_in(&before, "a").unwrap();
+        assert!(!account.unwrap().disabled);
+        assert_eq!(guilds.len(), 3);
+        let (account, guilds) = s.alert_access_snapshot("a").unwrap();
+        assert!(account.unwrap().disabled);
+        assert!(guilds.is_empty());
+    }
+
+    /// The change commits right after the first table was read. With one
+    /// transaction per table the list would have the alert twice on its way to
+    /// TICKET_ALERTS, and both readers would miss it on its way back.
+    #[test]
+    fn alert_that_changes_tables_meanwhile_is_read_exactly_once() {
+        type Reader = fn(&RedbStore) -> Vec<Alert>;
+        let ts = TempStore::new("alertsnapshot");
+        let s = &ts.store;
+        let readers: [(&str, Reader); 2] = [
+            ("all_alerts", |s| s.all_alerts()),
+            ("get_alert", |s| s.get_alert("a1").into_iter().collect()),
+        ];
+        for (name, read) in readers {
+            for (old, new) in [("notice", TICKET_ALERT_KIND), (TICKET_ALERT_KIND, "notice")] {
+                let kinds = || -> Vec<String> { read(s).into_iter().map(|a| a.kind).collect() };
+                s.push_alert(&alert("a1", old, 1)).unwrap();
+                assert_eq!(kinds(), [old], "{name} before {old} -> {new}");
+
+                *s.alert_between_reads.lock().unwrap() = Some(alert("a1", new, 1));
+                assert_eq!(kinds(), [old], "{name} during {old} -> {new}");
+                // Only that read can have taken the queued change and committed it.
+                assert!(s.alert_between_reads.lock().unwrap().is_none(), "{name}");
+                assert_eq!(kinds(), [new], "{name} after {old} -> {new}");
+            }
+        }
     }
 }

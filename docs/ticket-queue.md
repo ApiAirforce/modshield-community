@@ -70,7 +70,71 @@ remove is not handled.
 
 ## Notes
 
+- If Discord cannot confirm a move and the bot cannot warn the ticket
+  channel, check **Alerts** in the dashboard. Use the channel ID in the
+  alert to find the ticket in Discord, then run `!ticket status team`,
+  `!ticket status user` or `!ticket status owner` to confirm its queue.
+  Check the channel again after outstanding edits have settled. A manual
+  move can look identical to a delayed bot edit. A repair can correct the
+  current category, but edits without a confirmed response and incidents
+  from before tracking began stay flagged while the Discord channel can still be routed. Closing and reopening a dashboard record does not cancel a pending edit.
+  Marking an alert as read only acknowledges the notification.
+- Ticket warnings require a current team role or a live Discord management
+  check. Team viewers can read them. If a check times out, select the
+  server in **Alerts** to check it separately. Choose **Older alerts**
+  for earlier pages. Bulk acknowledgement applies only in All servers.
+- The Alerts inbox and ticket links require the Svelte dashboard. Classic
+  has no Alerts inbox. For self-hosted installations, run `npm ci` and
+  `npm run build` inside `dashboard-web`, deploy `dashboard-web/dist` in
+  the bot's working directory, set `DASHBOARD_UI=next`, and restart the bot.
 - Moving a ticket only changes its category. Channel permissions are never
   changed or synced with the category.
 - Tickets opened before the queue was enabled are not moved automatically.
   Staff can start tracking one with `!ticket status …`.
+
+## Returning to an older version
+
+Protected ticket warnings have their own table. At every start, the bot moves
+any that are still in the regular alert table, in a single transaction. If that
+fails, nothing is moved and the bot does not open the database.
+
+The move does not make every older version safe. There is no general downgrade
+guarantee.
+
+### Choose the target version
+
+A target is acceptable only if one of these applies:
+
+- It predates ticket warnings. It never writes them and cannot see the separate
+  table.
+- It writes ticket warnings only to the separate table and checks current
+  access before showing them.
+
+These are not acceptable, even after the move:
+
+- A version that writes new ticket warnings to the regular table and shows them
+  based on cached permissions, like the first versions with ticket warnings.
+- Any later build that still writes them to the regular table, even if it checks
+  current access itself. Another rollback could expose those warnings.
+
+To check a target, search its source code for `ticket_category_unconfirmed`. If
+there is no match, it predates ticket warnings. If there is one, make sure every
+write goes to the separate table. When in doubt, do not use that version.
+
+### Return to it
+
+1. Rehearse all steps on a copy of the database, with the exact target build and
+   a separate bot token.
+2. Start the current version on the live database and make sure it starts
+   successfully. This moves any remaining warnings.
+3. Stop the bot and back up its database. Check who can sign in to the dashboard
+   and who can read the backup.
+4. Start the target version. Make sure **Alerts** shows no ticket warnings to
+   accounts without access to them.
+5. If anything is wrong, stop it and start the current version again.
+
+Never open a database or backup from before the move with an older version.
+Start the current version on it first. Do the same before another rollback if a
+version that writes to the regular table has run in the meantime.
+
+Do not copy raw data from the separate table back into the regular one.
