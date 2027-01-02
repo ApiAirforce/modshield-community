@@ -142,17 +142,18 @@ fn put_alert_in(
 }
 
 /// Set `read` in the stored JSON of one alert inside the caller's transaction. All
-/// other fields keep their values, including those this version doesn't know. The
+/// other values keep their exact text, including those of fields this version
+/// doesn't know. Parsing them could round a number or fail on deep nesting. The
 /// row stays in its table, so the number of rows doesn't change either.
 fn set_alert_read_in(
     rows: &mut redb::Table<'_, &'static str, &'static str>,
     id: &str,
 ) -> Result<(), String> {
-    let row: Option<serde_json::Value> = RedbStore::json_row_in(rows, id)?;
-    let Some(serde_json::Value::Object(mut row)) = row else {
-        return Err(format!("alert {id} isn't stored as a JSON object"));
-    };
-    row.insert("read".into(), true.into());
+    let row: Option<std::collections::BTreeMap<String, Box<serde_json::value::RawValue>>> =
+        RedbStore::json_row_in(rows, id)?;
+    let mut row = row.ok_or_else(|| format!("alert {id} isn't stored as a JSON object"))?;
+    let read = serde_json::value::to_raw_value(&true).map_err(|e| e.to_string())?;
+    row.insert("read".into(), read);
     let json = serde_json::to_string(&row).map_err(|e| e.to_string())?;
     rows.insert(id, json.as_str()).map_err(|e| e.to_string())?;
     Ok(())
@@ -5653,15 +5654,20 @@ mod tests {
     #[test]
     fn ticket_warnings_move_unchanged_and_restarts_need_no_scan() {
         let path = alert_db("alerts-move");
-        // `later` stands for a field this version doesn't know.
-        let row = |id: &str, kind: &str| {
+        // `later` stands for a field this version doesn't know. Parsed as a Value,
+        // `large` would lose digits and `nested` would fail.
+        let row = |id: &str, kind: &str, later: &str| {
             format!(
-                r#"{{"id":"{id}","created_unix":1,"scope":"guild:100","severity":"warn","kind":"{kind}","title":"T","later":[1,null,{{"x":18446744073709551615}}]}}"#
+                r#"{{"id":"{id}","created_unix":1,"scope":"guild:100","severity":"warn","kind":"{kind}","title":"T","later":{later}}}"#
             )
         };
-        let w1 = row("w1", TICKET_ALERT_KIND);
-        let w2 = row("w2", TICKET_ALERT_KIND);
-        let n1 = row("n1", "notice");
+        let large = r#"[1,null,{"x":18446744073709551617}]"#;
+        let nested = "[".repeat(200) + &"]".repeat(200);
+        assert!(serde_json::from_str::<serde_json::Value>(&nested).is_err());
+        let w1 = row("w1", TICKET_ALERT_KIND, large);
+        let w2 = row("w2", TICKET_ALERT_KIND, large);
+        let n1 = row("n1", "notice", large);
+        let deep = row("deep", "notice", &nested);
         // No version can load this one as an alert.
         let broken = "{".to_string();
         let old = OldVersion::open(&path);
@@ -5671,6 +5677,7 @@ mod tests {
             // An identical copy is no conflict.
             (TICKET_ALERTS, "w2", &w2),
             (ALERTS, "n1", &n1),
+            (ALERTS, "deep", &deep),
             (ALERTS, "broken", &broken),
         ] {
             old.put(table, id, raw);
@@ -5686,8 +5693,9 @@ mod tests {
                 assert!(s.get_str(ALERTS, id).is_none());
             }
             assert_eq!(s.get_str(ALERTS, "n1").as_ref(), Some(&n1));
+            assert_eq!(s.get_str(ALERTS, "deep").as_ref(), Some(&deep));
             assert_eq!(s.get_str(ALERTS, "broken").as_ref(), Some(&broken));
-            assert_eq!(rows(&s), "2");
+            assert_eq!(rows(&s), "3");
             assert_eq!(s.get_str(CONFIG, ALERTS_CHECKED_KEY), Some(rows(&s)));
         }
 
@@ -5698,20 +5706,26 @@ mod tests {
         let key = "dash_session:own";
         let session = format!(r#"{{"account_id":"a","expires_unix":{}}}"#, i64::MAX);
         s.put_str(CONFIG, key, &session).unwrap();
-        let all = [("w1", &w1), ("w2", &w2), ("n1", &n1)];
+        let all = [("w1", &w1), ("w2", &w2), ("n1", &n1), ("deep", &deep)];
         let table = |id: &str| match id {
-            "n1" => ALERTS,
+            "n1" | "deep" => ALERTS,
             _ => TICKET_ALERTS,
+        };
+        // The stored text of each field.
+        let texts = |raw: &str| {
+            let fields: std::collections::BTreeMap<String, Box<serde_json::value::RawValue>> =
+                serde_json::from_str(raw).unwrap();
+            let texts = fields.into_iter().map(|(k, v)| (k, v.get().to_string()));
+            texts.collect::<std::collections::BTreeMap<_, _>>()
         };
         let assert_only_read_changed = |step: &str| {
             for (id, raw) in all {
                 let stored = s.get_str(table(id), id).unwrap();
-                let stored: serde_json::Value = serde_json::from_str(&stored).unwrap();
-                let mut expected: serde_json::Value = serde_json::from_str(raw).unwrap();
-                expected["read"] = true.into();
-                assert_eq!(stored, expected, "{step} {id}");
+                let mut expected = texts(raw);
+                expected.insert("read".into(), "true".into());
+                assert_eq!(texts(&stored), expected, "{step} {id}");
             }
-            assert_eq!(rows(&s), "2", "{step}");
+            assert_eq!(rows(&s), "3", "{step}");
             assert_eq!(s.get_str(CONFIG, ALERTS_CHECKED_KEY), Some(rows(&s)));
         };
         for (id, _) in all {
@@ -5725,7 +5739,7 @@ mod tests {
         let scopes = std::collections::HashSet::from(["guild:100".to_string()]);
         let selection = s.select_unread(key, "a", true, |_| Ok(scopes)).unwrap();
         let marked = s.acknowledge_alerts(&selection, key, "a", None, |_| false, |_, _| Ok(()));
-        assert_eq!(marked.unwrap().0, 3);
+        assert_eq!(marked.unwrap().0, 4);
         assert_only_read_changed("bulk");
 
         // Each write keeps the number current.
@@ -5733,7 +5747,7 @@ mod tests {
         let warning = alert("w3", TICKET_ALERT_KIND, 3);
         s.push_ticket_alert(77, &warning).unwrap();
         s.mark_alert_read("w3", true).unwrap();
-        assert_eq!(rows(&s), "3");
+        assert_eq!(rows(&s), "4");
         assert_eq!(s.get_str(CONFIG, ALERTS_CHECKED_KEY), Some(rows(&s)));
         drop(s);
         std::fs::remove_file(path).unwrap();
