@@ -195,8 +195,15 @@ pub(crate) struct AlertAccess {
 /// The alerts [`RedbStore::select_unread`] found, and the scopes it searched.
 pub(crate) struct AckSelection {
     pub(crate) scopes: std::collections::HashSet<String>,
-    /// The id and scope of each alert. Its row is read again before it is written.
-    alerts: Vec<(String, String)>,
+    pub(crate) alerts: Vec<AckCandidate>,
+}
+
+/// An alert as it was when it was selected. Its row is read again before it is
+/// written.
+pub(crate) struct AckCandidate {
+    pub(crate) id: String,
+    pub(crate) kind: String,
+    pub(crate) scope: String,
 }
 
 /// Why an alert was not acknowledged. Nothing was written in any of these cases.
@@ -4177,13 +4184,15 @@ impl RedbStore {
     }
 
     /// Select the unread alerts for [`Self::acknowledge_alerts`]. `scopes` names
-    /// those to search. The search reads every alert, so it must not hold up the
+    /// those to search. Without `tickets` the table of the ticket warnings isn't
+    /// read at all. The search reads every other alert, so it must not hold up the
     /// only writer. It allows nothing: the session, the rights and the alerts are
     /// all checked again in the transaction that writes.
     pub(crate) fn select_unread(
         &self,
         key: &str,
         account_id: &str,
+        tickets: bool,
         scopes: impl FnOnce(&AlertAccess) -> Result<std::collections::HashSet<String>, AckError>,
     ) -> Result<AckSelection, AckError> {
         let r = self.db.begin_read().map_err(|e| e.to_string())?;
@@ -4194,7 +4203,8 @@ impl RedbStore {
         let access = Self::access_rows_in(&cfg, &teams, &members, &accounts, key, account_id)?;
         let scopes = scopes(&access)?;
         let mut alerts = Vec::new();
-        for table in [ALERTS, TICKET_ALERTS] {
+        let tickets = tickets.then_some(TICKET_ALERTS);
+        for table in std::iter::once(ALERTS).chain(tickets) {
             let rows = r.open_table(table).map_err(|e| e.to_string())?;
             for row in rows.iter().map_err(|e| e.to_string())? {
                 let (_, raw) = row.map_err(|e| e.to_string())?;
@@ -4203,18 +4213,22 @@ impl RedbStore {
                     continue;
                 };
                 if !alert.read && scopes.contains(&alert.scope) {
-                    alerts.push((alert.id, alert.scope));
+                    alerts.push(AckCandidate {
+                        id: alert.id,
+                        kind: alert.kind,
+                        scope: alert.scope,
+                    });
                 }
             }
         }
         Ok(AckSelection { scopes, alerts })
     }
 
-    /// [`Self::acknowledge_alert`] for an earlier selection. Only its alerts are
-    /// read, and only those still unread in the scope they were selected in go to
-    /// `decide`, which drops what the session may not acknowledge now. It also
-    /// runs for an empty selection. Returns the number of alerts marked and the
-    /// result of `decide`.
+    /// [`Self::acknowledge_alert`] for an earlier selection. `decide` drops what
+    /// the session may not acknowledge now, before any of these alerts is read. A
+    /// row that is left is written only if it is still unread and has the kind and
+    /// scope `decide` allowed. This also runs for an empty selection. Returns the
+    /// number of alerts marked and the result of `decide`.
     pub(crate) fn acknowledge_alerts<R>(
         &self,
         selection: &AckSelection,
@@ -4222,26 +4236,31 @@ impl RedbStore {
         account_id: &str,
         actor: Option<&str>,
         is_operator: impl Fn(&Account) -> bool,
-        decide: impl FnOnce(&AlertAccess, &mut Vec<Alert>) -> Result<R, AckError>,
+        decide: impl FnOnce(&AlertAccess, &mut Vec<&AckCandidate>) -> Result<R, AckError>,
     ) -> Result<(usize, R), AckError> {
         let w = self.db.begin_write().map_err(|e| e.to_string())?;
         let marked = {
             let mut cfg = w.open_table(CONFIG).map_err(|e| e.to_string())?;
             let access = Self::ack_access_in(&w, &cfg, key, account_id, actor, is_operator)?;
-            let mut due: Vec<Alert> = Vec::new();
-            for table in [ALERTS, TICKET_ALERTS] {
+            let mut due: Vec<&AckCandidate> = selection.alerts.iter().collect();
+            let rights = decide(&access, &mut due)?;
+            let mut found: Vec<Alert> = Vec::new();
+            for (ticket, table) in [(false, ALERTS), (true, TICKET_ALERTS)] {
                 let rows = w.open_table(table).map_err(|e| e.to_string())?;
-                for (id, scope) in &selection.alerts {
-                    let row: Option<Alert> = Self::json_row_in(&rows, id)?;
-                    due.extend(row.filter(|a| !a.read && a.scope == *scope));
+                for c in &due {
+                    if (c.kind == TICKET_ALERT_KIND) != ticket {
+                        continue;
+                    }
+                    let row: Option<Alert> = Self::json_row_in(&rows, &c.id)?;
+                    let same = |a: &Alert| !a.read && a.scope == c.scope && a.kind == c.kind;
+                    found.extend(row.filter(same));
                 }
             }
-            let rights = decide(&access, &mut due)?;
-            for alert in &mut due {
+            for alert in &mut found {
                 alert.read = true;
                 put_alert_in(&w, &mut cfg, alert)?;
             }
-            (due.len(), rights)
+            (found.len(), rights)
         };
         self.commit_checked(w)?;
         Ok(marked)

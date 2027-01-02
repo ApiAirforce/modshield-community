@@ -3801,14 +3801,14 @@ struct AckRights {
 
 impl AckRights {
     // A missing alert and one that is not visible must look the same.
-    fn check(&self, alert: &Alert) -> Result<(), AckError> {
-        if !self.scopes.contains(&alert.scope) {
+    fn check(&self, kind: &str, scope: &str) -> Result<(), AckError> {
+        if !self.scopes.contains(scope) {
             return Err(AckError::NotFound);
         }
-        if alert.kind != "ticket_category_unconfirmed" {
+        if kind != "ticket_category_unconfirmed" {
             return Ok(());
         }
-        let Some(guild) = alert.scope.strip_prefix("guild:") else {
+        let Some(guild) = scope.strip_prefix("guild:") else {
             return Err(AckError::NotFound);
         };
         match self.warnings.get(guild).copied() {
@@ -3917,7 +3917,7 @@ fn ack_one_alert(
                 if exact && scope.starts_with("guild:") && sent != Some(scope) {
                     return Err(AckError::NotFound);
                 }
-                ack_rights(st, access, verified)?.check(alert)
+                ack_rights(st, access, verified)?.check(&alert.kind, scope)
             },
         )
         .map_err(ack_refused)?;
@@ -3952,7 +3952,7 @@ fn ack_all_alerts(
     let key = session_store_key(&token);
     let selection = st
         .store
-        .select_unread(&key, &session.account_id, |access| {
+        .select_unread(&key, &session.account_id, verified.tickets, |access| {
             Ok(ack_rights(st, access, verified)?.scopes)
         })
         .map_err(ack_refused)?;
@@ -3978,7 +3978,7 @@ fn ack_selected_alerts(
             |account| account_is_operator(st, account),
             |access, due| {
                 let rights = ack_rights(st, access, verified)?;
-                due.retain(|alert| rights.check(alert).is_ok());
+                due.retain(|alert| rights.check(&alert.kind, &alert.scope).is_ok());
                 Ok(rights)
             },
         )
@@ -11806,7 +11806,8 @@ mod tests {
     /// What a bulk acknowledgement of session "own" selects now.
     fn select_for_bulk(st: &AppState, verified: &AlertAuthority) -> crate::store::AckSelection {
         let key = session_store_key("own");
-        let selected = st.store.select_unread(&key, "a", |access| {
+        let tickets = verified.tickets;
+        let selected = st.store.select_unread(&key, "a", tickets, |access| {
             let rights = ack_rights(st, access, verified)?;
             Ok(rights.scopes)
         });
@@ -11930,6 +11931,56 @@ mod tests {
         let bulk = ack_selected_alerts(&st, &key, &session, &selection, &verified);
         assert_eq!(bulk.unwrap_err().0, StatusCode::UNAUTHORIZED);
         assert!(!is_read(&st, "moved") && !is_read(&st, "late"));
+        server.abort();
+        drop(st);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn bulk_selects_ticket_warnings_only_for_a_client_that_takes_them() {
+        let (mut st, path) = test_dashboard_state();
+        let lost = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ok = |_: &str| StatusCode::OK;
+        let server = start_alert_discord(&mut st, &["100"], &lost, ok).await;
+        push_notice(&st, "changed", "100", 1);
+        push_notice(&st, "n100", "100", 2);
+        push_warning(&st, "w100", "100", 3);
+        let key = session_store_key("own");
+        let (session, verified) = refresh_for_bulk(&st).await;
+        let old = AlertAuthority::default();
+        let ids = |selection: &crate::store::AckSelection| -> Vec<String> {
+            selection.alerts.iter().map(|a| a.id.clone()).collect()
+        };
+        let ordinary = select_for_bulk(&st, &old);
+        assert_eq!(ids(&ordinary), ["changed", "n100"]);
+        let all = select_for_bulk(&st, &verified);
+        assert_eq!(ids(&all), ["changed", "n100", "w100"]);
+
+        // One message turns into a warning before the write. It was selected as
+        // an ordinary one, so it stays unread. An old client may not acknowledge
+        // w100, not even from a selection that has it.
+        push_warning(&st, "changed", "100", 1);
+        for (selection, client, marked, warning_read) in [
+            (&ordinary, &old, 1, false),
+            (&all, &old, 0, false),
+            (&all, &verified, 1, true),
+        ] {
+            let bulk = ack_selected_alerts(&st, &key, &session, selection, client);
+            let bulk = bulk.unwrap().0;
+            assert_eq!(bulk["marked"], marked);
+            assert_eq!(bulk["incomplete"], false);
+            assert!(is_read(&st, "n100") && !is_read(&st, "changed"));
+            assert_eq!(is_read(&st, "w100"), warning_read);
+        }
+
+        // The same through the handler, with another ordinary message.
+        push_notice(&st, "late", "100", 4);
+        let bulk = read_all(&st, &[]).await;
+        assert_eq!(bulk["marked"], 1);
+        assert!(is_read(&st, "late") && !is_read(&st, "changed"));
+        let bulk = read_all(&st, &ticket_client(&[])).await;
+        assert_eq!(bulk["marked"], 1);
+        assert!(is_read(&st, "changed"));
         server.abort();
         drop(st);
         std::fs::remove_file(path).unwrap();
