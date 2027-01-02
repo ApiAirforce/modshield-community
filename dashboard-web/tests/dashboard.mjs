@@ -1,6 +1,7 @@
 // Test the production bundle without an account, a running bot or a Discord connection.
 // Every request is intercepted, including the first HTML navigation.
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { gzipSync } from "node:zlib";
 import { extname, resolve, sep } from "node:path";
@@ -46,6 +47,7 @@ let loggedIn = false;
 const outage = new Set();
 let saved;
 const assets = new Map();
+const themeRequests = new Set();
 
 let olderUnread = false;
 let partialOrder;
@@ -90,6 +92,7 @@ async function respond(route) {
     const body = await readFile(file);
     const type = {".html":"text/html", ".js":"text/javascript", ".css":"text/css", ".svg":"image/svg+xml"}[extname(file)];
     if (extname(file) === ".js") assets.set(path, gzipSync(body).length);
+    if (path === "/theme.js") themeRequests.add(path + url.search);
     return route.fulfill({ contentType: type, body });
   }
   calls.push(path);
@@ -332,6 +335,23 @@ try {
   await heading("Servers");
   assert.ok(![...assets.keys()].some(s => /AdminPage|ServerPage|GuildAnalytics/.test(s)));
   console.log("Home gzip bytes including theme", [...assets.values()].reduce((a,b)=>a+b,0));
+
+  // Caches may keep theme.js for a year, so its URL carries the hash of the built file. The plain
+  // script tag blocks until it is loaded, right before the inline script that applies the theme.
+  const builtTheme = await readFile(resolve(root, "theme.js"));
+  const themeUrl = "/theme.js?v=" + createHash("sha256").update(builtTheme).digest("hex").slice(0, 16);
+  assert.deepEqual(await page.evaluate(() => {
+    const script = document.querySelector('script[src*="theme.js"]');
+    return [script?.outerHTML, script?.nextElementSibling?.outerHTML];
+  }), [`<script src="${themeUrl}"></script>`, "<script>window.ModshieldTheme?.bootstrap();</script>"]);
+  assert.deepEqual([...themeRequests], [themeUrl]);
+  // The page uses the palette of the loaded script.
+  const [appliedBg, themeBg] = await page.evaluate(() => [
+    document.documentElement.style.getPropertyValue("--bg"), window.ModshieldTheme?.resolve().colors.bg,
+  ]);
+  assert.ok(themeBg, "theme.js not loaded");
+  assert.equal(appliedBg, themeBg);
+
   await page.getByLabel("Tickets for Design community").click();
   await page.getByText("Example support case").first().waitFor();
   await page.reload();

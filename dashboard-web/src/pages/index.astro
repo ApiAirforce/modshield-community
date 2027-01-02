@@ -1,6 +1,13 @@
 ---
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import "../index.css";
 import App from "../App.svelte";
+
+// Caches may keep /theme.js for a year, so every change of its content needs a new URL. The path
+// is relative to dashboard-web, where builds run. This file itself moves when it is bundled.
+const themeHash = createHash("sha256").update(readFileSync("public/theme.js")).digest("hex").slice(0, 16);
+const themeUrl = "/theme.js?v=" + themeHash;
 ---
 <!doctype html>
 <html lang="en" data-theme="midnight">
@@ -16,7 +23,7 @@ import App from "../App.svelte";
         if (saved?.presetId) document.documentElement.dataset.theme = saved.presetId;
       } catch {}
     </script>
-    <script is:inline src="/theme.js"></script>
+    <script is:inline src={themeUrl}></script>
     <script is:inline>window.ModshieldTheme?.bootstrap();</script>
   </head>
   <body>
