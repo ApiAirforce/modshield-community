@@ -79,7 +79,7 @@ const ACTIVITY: TableDefinition<&str, &str> = TableDefinition::new("activity");
 /// Dashboard / operator alerts (inbox). Keyed by alert id → [`Alert`] JSON.
 /// Versions that don't know [`TICKET_ALERTS`] show every row here to anyone whose
 /// session lists its scope. Write only through [`put_alert_in`], which keeps
-/// ticket warnings out.
+/// ticket warnings out, or change a row in place with [`set_alert_read_in`].
 const ALERTS: TableDefinition<&str, &str> = TableDefinition::new("alerts");
 /// Alerts of kind [`TICKET_ALERT_KIND`], keyed like [`ALERTS`]. After a rollback
 /// an older version on the same file never reads this table.
@@ -141,6 +141,23 @@ fn put_alert_in(
     Ok(())
 }
 
+/// Set `read` in the stored JSON of one alert inside the caller's transaction. All
+/// other fields keep their values, including those this version doesn't know. The
+/// row stays in its table, so the number of rows doesn't change either.
+fn set_alert_read_in(
+    rows: &mut redb::Table<'_, &'static str, &'static str>,
+    id: &str,
+) -> Result<(), String> {
+    let row: Option<serde_json::Value> = RedbStore::json_row_in(rows, id)?;
+    let Some(serde_json::Value::Object(mut row)) = row else {
+        return Err(format!("alert {id} isn't stored as a JSON object"));
+    };
+    row.insert("read".into(), true.into());
+    let json = serde_json::to_string(&row).map_err(|e| e.to_string())?;
+    rows.insert(id, json.as_str()).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 /// Move ticket warnings written by an older version out of [`ALERTS`], unchanged,
 /// inside the transaction that opens the store. Scans only if that table has
 /// gained rows since the last check. A row whose kind can't be read stays, no
@@ -191,6 +208,10 @@ pub(crate) struct AlertAccess {
     /// The session row. Its content belongs to the dashboard.
     pub(crate) session: String,
 }
+
+/// The account of a session, its role on every server its teams show it, by raw
+/// id, and the session row.
+type SessionAccess = (Account, std::collections::HashMap<String, TeamRole>, String);
 
 /// The alerts [`RedbStore::select_unread`] found, and the scopes it searched.
 pub(crate) struct AckSelection {
@@ -3965,7 +3986,7 @@ impl RedbStore {
         Self::alert_access_in(&r, account_id)
     }
 
-    /// [`Self::alert_access_in`] for a request of the session at `key`, or `None`
+    /// [`Self::account_roles_in`] for a request of the session at `key`, or `None`
     /// if [`Self::alert_session_in`] refuses it in the same transaction. The last
     /// part is the session row it has accepted, with the servers stored in it.
     pub fn alert_session_snapshot(
@@ -3974,11 +3995,12 @@ impl RedbStore {
         account_id: &str,
         actor: Option<&str>,
         is_operator: impl Fn(&Account) -> bool,
-    ) -> Result<Option<(Account, std::collections::HashSet<String>, String)>, String> {
+    ) -> Result<Option<SessionAccess>, String> {
         let r = self.db.begin_read().map_err(|e| e.to_string())?;
         let cfg = r.open_table(CONFIG).map_err(|e| e.to_string())?;
-        let accounts = r.open_table(ACCOUNTS).map_err(|e| e.to_string())?;
+        let teams = r.open_table(TEAMS).map_err(|e| e.to_string())?;
         let members = r.open_table(TEAM_MEMBERS).map_err(|e| e.to_string())?;
+        let accounts = r.open_table(ACCOUNTS).map_err(|e| e.to_string())?;
         if !Self::alert_session_in(
             &cfg,
             &accounts,
@@ -3992,10 +4014,11 @@ impl RedbStore {
         }
         let row = cfg.get(key).map_err(|e| e.to_string())?;
         let session = row.map(|v| v.value().to_string());
-        let (account, guilds) = Self::alert_access_in(&r, account_id)?;
+        let (account, roles) =
+            Self::account_roles_in(&cfg, &teams, &members, &accounts, account_id)?;
         Ok(account
             .zip(session)
-            .map(|(account, session)| (account, guilds, session)))
+            .map(|(account, session)| (account, roles, session)))
     }
 
     /// Whether the session at `key` is live, belongs to `expected` and was opened
@@ -4057,11 +4080,8 @@ impl RedbStore {
         }
     }
 
-    /// The account and the raw ids of all servers its teams show it now, on every
-    /// platform and in any role. Both come from the caller's read transaction, so a
-    /// change meanwhile is in the whole result or not at all. An index row alone
-    /// grants nothing: the team, the membership and the claim it stands for must
-    /// exist. A failed read is an error, not a missing server.
+    /// [`Self::account_roles_in`] without the roles.
+    #[cfg(test)]
     fn alert_access_in(
         r: &redb::ReadTransaction,
         account_id: &str,
@@ -4075,8 +4095,11 @@ impl RedbStore {
         Ok((account, roles.into_keys().collect()))
     }
 
-    /// The account and its role on every server its teams show it, from the
-    /// tables of one transaction.
+    /// The account and its role on every server its teams show it now, by raw id
+    /// and on every platform. Both come from the tables of one transaction, so a
+    /// change meanwhile is in the whole result or not at all. An index row alone
+    /// grants nothing: the team, the membership and the claim it stands for must
+    /// exist. A failed read is an error, not a missing server.
     fn account_roles_in(
         cfg: &impl ReadableTable<&'static str, &'static str>,
         teams: &impl ReadableTable<&'static str, &'static str>,
@@ -4168,17 +4191,17 @@ impl RedbStore {
     ) -> Result<(), AckError> {
         let w = self.db.begin_write().map_err(|e| e.to_string())?;
         {
-            let mut cfg = w.open_table(CONFIG).map_err(|e| e.to_string())?;
+            let cfg = w.open_table(CONFIG).map_err(|e| e.to_string())?;
             let access = Self::ack_access_in(&w, &cfg, key, account_id, actor, is_operator)?;
-            let mut found: Option<Alert> = None;
+            let mut found = None;
             for table in [ALERTS, TICKET_ALERTS] {
                 let rows = w.open_table(table).map_err(|e| e.to_string())?;
-                found = found.or(Self::json_row_in(&rows, id)?);
+                let row: Option<Alert> = Self::json_row_in(&rows, id)?;
+                found = found.or(row.map(|alert| (rows, alert)));
             }
-            let mut alert = found.ok_or(AckError::NotFound)?;
+            let (mut rows, alert) = found.ok_or(AckError::NotFound)?;
             check(&access, &alert)?;
-            alert.read = true;
-            put_alert_in(&w, &mut cfg, &alert)?;
+            set_alert_read_in(&mut rows, id)?;
         }
         self.commit_checked(w).map_err(AckError::Store)
     }
@@ -4240,27 +4263,26 @@ impl RedbStore {
     ) -> Result<(usize, R), AckError> {
         let w = self.db.begin_write().map_err(|e| e.to_string())?;
         let marked = {
-            let mut cfg = w.open_table(CONFIG).map_err(|e| e.to_string())?;
+            let cfg = w.open_table(CONFIG).map_err(|e| e.to_string())?;
             let access = Self::ack_access_in(&w, &cfg, key, account_id, actor, is_operator)?;
             let mut due: Vec<&AckCandidate> = selection.alerts.iter().collect();
             let rights = decide(&access, &mut due)?;
-            let mut found: Vec<Alert> = Vec::new();
+            let mut n = 0;
             for (ticket, table) in [(false, ALERTS), (true, TICKET_ALERTS)] {
-                let rows = w.open_table(table).map_err(|e| e.to_string())?;
+                let mut rows = w.open_table(table).map_err(|e| e.to_string())?;
                 for c in &due {
                     if (c.kind == TICKET_ALERT_KIND) != ticket {
                         continue;
                     }
                     let row: Option<Alert> = Self::json_row_in(&rows, &c.id)?;
                     let same = |a: &Alert| !a.read && a.scope == c.scope && a.kind == c.kind;
-                    found.extend(row.filter(same));
+                    if row.as_ref().is_some_and(same) {
+                        set_alert_read_in(&mut rows, &c.id)?;
+                        n += 1;
+                    }
                 }
             }
-            for alert in &mut found {
-                alert.read = true;
-                put_alert_in(&w, &mut cfg, alert)?;
-            }
-            (found.len(), rights)
+            (n, rights)
         };
         self.commit_checked(w)?;
         Ok(marked)
@@ -5634,7 +5656,7 @@ mod tests {
         // `later` stands for a field this version doesn't know.
         let row = |id: &str, kind: &str| {
             format!(
-                r#"{{"id":"{id}","created_unix":1,"scope":"guild:100","severity":"warn","kind":"{kind}","title":"T","later":[1]}}"#
+                r#"{{"id":"{id}","created_unix":1,"scope":"guild:100","severity":"warn","kind":"{kind}","title":"T","later":[1,null,{{"x":18446744073709551615}}]}}"#
             )
         };
         let w1 = row("w1", TICKET_ALERT_KIND);
@@ -5669,8 +5691,44 @@ mod tests {
             assert_eq!(s.get_str(CONFIG, ALERTS_CHECKED_KEY), Some(rows(&s)));
         }
 
-        // Each write keeps the number current.
+        // Acknowledging, alone or in bulk, changes nothing in a row but `read`.
         let s = RedbStore::open(&path).unwrap();
+        let account: Account = serde_json::from_str(r#"{"id":"a"}"#).unwrap();
+        s.save_account(&account).unwrap();
+        let key = "dash_session:own";
+        let session = format!(r#"{{"account_id":"a","expires_unix":{}}}"#, i64::MAX);
+        s.put_str(CONFIG, key, &session).unwrap();
+        let all = [("w1", &w1), ("w2", &w2), ("n1", &n1)];
+        let table = |id: &str| match id {
+            "n1" => ALERTS,
+            _ => TICKET_ALERTS,
+        };
+        let assert_only_read_changed = |step: &str| {
+            for (id, raw) in all {
+                let stored = s.get_str(table(id), id).unwrap();
+                let stored: serde_json::Value = serde_json::from_str(&stored).unwrap();
+                let mut expected: serde_json::Value = serde_json::from_str(raw).unwrap();
+                expected["read"] = true.into();
+                assert_eq!(stored, expected, "{step} {id}");
+            }
+            assert_eq!(rows(&s), "2", "{step}");
+            assert_eq!(s.get_str(CONFIG, ALERTS_CHECKED_KEY), Some(rows(&s)));
+        };
+        for (id, _) in all {
+            let done = s.acknowledge_alert(id, key, "a", None, |_| false, |_, _| Ok(()));
+            done.unwrap();
+        }
+        assert_only_read_changed("single");
+        for (id, raw) in all {
+            s.put_str(table(id), id, raw).unwrap();
+        }
+        let scopes = std::collections::HashSet::from(["guild:100".to_string()]);
+        let selection = s.select_unread(key, "a", true, |_| Ok(scopes)).unwrap();
+        let marked = s.acknowledge_alerts(&selection, key, "a", None, |_| false, |_, _| Ok(()));
+        assert_eq!(marked.unwrap().0, 3);
+        assert_only_read_changed("bulk");
+
+        // Each write keeps the number current.
         s.push_alert(&alert("n2", "notice", 2)).unwrap();
         let warning = alert("w3", TICKET_ALERT_KIND, 3);
         s.push_ticket_alert(77, &warning).unwrap();
@@ -5829,10 +5887,17 @@ mod tests {
         // row of another one.
         own_until(now + 300);
         let own = s.alert_session_snapshot(key, "admin", None, |_| false);
-        let (account, guilds, row) = own.unwrap().unwrap();
+        let (account, roles, row) = own.unwrap().unwrap();
         assert_eq!(account.id, "admin");
-        assert!(guilds.contains(&claim.guild));
+        assert_eq!(roles.get(&claim.guild), Some(&TeamRole::Admin));
         assert_eq!(s.get_config_blob(key), Some(row));
+        // A demotion keeps the server and the session, with the lower role.
+        for role in [TeamRole::Moderator, TeamRole::Viewer] {
+            s.set_member_role("team01", "admin", role).unwrap();
+            let own = s.alert_session_snapshot(key, "admin", None, |_| false);
+            let (_, roles, _) = own.unwrap().unwrap();
+            assert_eq!(roles.get(&claim.guild), Some(&role));
+        }
         assert!(!live(owner, |_| false));
         let other = s.alert_session_snapshot(key, "heir", None, |_| false);
         assert!(other.unwrap().is_none());

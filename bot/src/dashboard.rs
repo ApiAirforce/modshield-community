@@ -2985,7 +2985,7 @@ async fn list_alerts(
         .map(|scope| {
             let ticket_read = scope
                 .strip_prefix("guild:")
-                .is_some_and(|guild| can_view_ticket_alerts(&st, &current, guild, &verified));
+                .is_some_and(|guild| can_view_ticket_alerts(guild, &verified));
             (scope.as_str(), ticket_read)
         })
         .collect();
@@ -3011,7 +3011,7 @@ async fn list_alerts(
     let can_mark_all = requested.is_none()
         && alerts
             .iter()
-            .any(|a| !a.read && can_ack_alert(&st, &current, a, &verified));
+            .any(|a| !a.read && can_ack_alert(a, &verified));
     // Covers the selected server or the whole inbox. Never derived from
     // alert rows, so it reveals nothing about a hidden warning.
     let verification_pending = open || !verified.pending.is_empty();
@@ -3037,7 +3037,7 @@ async fn list_alerts(
     let alerts: Vec<_> = page
         .into_iter()
         .map(|alert| {
-            let allowed = !alert.read && can_ack_alert(&st, &current, &alert, &verified);
+            let allowed = !alert.read && can_ack_alert(&alert, &verified);
             let retry = !allowed
                 && !alert.read
                 && alert.kind == "ticket_category_unconfirmed"
@@ -3051,9 +3051,11 @@ async fn list_alerts(
             item
         })
         .collect();
+    // The server filter is built from `scopes`. They are all of the last
+    // snapshot, also if the rows are those of a selected server.
     let mut body = json!({
         "alerts": alerts,
-        "scopes": scopes,
+        "scopes": verified.scopes,
         "can_mark_all": can_mark_all,
         "has_more": has_more,
         "next_cursor": next_cursor,
@@ -3102,7 +3104,7 @@ fn count_unread(
 ) -> Result<(usize, bool), (StatusCode, Json<Value>)> {
     let (scopes, pending) =
         readable_alert_scopes(st, headers, session, scopes, None, &mut verified)?;
-    let visible = visible_alerts(st, session, &scopes, unread, &verified);
+    let visible = visible_alerts(&scopes, unread, &verified);
     Ok((visible.len(), pending))
 }
 
@@ -3123,7 +3125,7 @@ fn readable_alert_scopes(
 ) -> Result<(Vec<String>, bool), (StatusCode, Json<Value>)> {
     let key = session_store_key(&cookie_value(headers, "session").unwrap_or_default());
     let actor = session.impersonator_id.as_deref();
-    let (account, team, row) = st
+    let (account, roles, row) = st
         .store
         .alert_session_snapshot(&key, &session.account_id, actor, |a| {
             account_is_operator(st, a)
@@ -3133,25 +3135,27 @@ fn readable_alert_scopes(
     // The store has just accepted this row, so only a damaged one fails here.
     let stored: Session =
         serde_json::from_str(&row).map_err(|_| deny(StatusCode::UNAUTHORIZED, "not logged in"))?;
-    let access = (Some(account), team);
+    let access = (Some(account), roles);
     Ok(alert_scopes_with(
         st, &stored, access, scopes, selected, verified,
     ))
 }
 
 // A scope lost since the refresh shows nothing, not even ordinary alerts.
-// `session`, `account` and `team`, all servers of its teams, come from one
+// `session`, `account` and `roles`, by server of its teams, come from one
 // snapshot, so ordinary alerts and warnings follow the same roles. Reading a
-// role twice could hide a warning and still call the answer complete.
+// role twice could hide a warning and still call the answer complete, or show
+// one without saying that a check could still allow to acknowledge it.
 // A server known from the session alone shows nothing either once Discord has
 // refused every linked user. Until then its check is open: its ordinary alerts
 // are visible, and the answer says that it is incomplete.
 // Returns those of the refreshed `scopes` that remain, only the `selected` one
-// if set, and whether anything about them is open. Sets `verified.readable`.
+// if set, and whether reading any of them is open. Sets `scopes`, `readable`,
+// `writable` and `pending` of `verified`.
 fn alert_scopes_with(
     st: &AppState,
     session: &Session,
-    (account, team): (Option<Account>, std::collections::HashSet<String>),
+    (account, roles): (Option<Account>, HashMap<String, TeamRole>),
     scopes: &[String],
     selected: Option<&str>,
     verified: &mut AlertAuthority,
@@ -3162,14 +3166,16 @@ fn alert_scopes_with(
         uid.is_some_and(|uid| users.contains(uid))
     };
     let refused = |guild: &str| verified.settles(guild, &users) && !granted(guild);
-    let mut current = vec![format!("account:{}", session.account_id)];
+    let mut all = vec![format!("account:{}", session.account_id)];
     if account.as_ref().is_some_and(|a| account_is_operator(st, a)) {
-        current.push("operator".into());
+        all.push("operator".into());
     }
     let own = session.guilds.iter().map(|g| &g.id);
-    let servers = own.filter(|guild| !refused(guild)).chain(&team);
-    current.extend(servers.map(|guild| format!("guild:{guild}")));
-    let current = select_scopes(&current, selected);
+    let servers = own.filter(|guild| !refused(guild)).chain(roles.keys());
+    // A server can be in both. Sorted, because `roles` has no fixed order.
+    let servers: std::collections::BTreeSet<_> = servers.collect();
+    all.extend(servers.iter().map(|guild| format!("guild:{guild}")));
+    let current = select_scopes(&all, selected);
     // The rows cover the scopes of the refresh. Those of a scope added since
     // then are missing, so the answer stays open. Leaving out those of a lost
     // scope doesn't make it incomplete.
@@ -3180,34 +3186,39 @@ fn alert_scopes_with(
         let active = account.as_ref().is_some_and(|a| !a.disabled);
         let can_check = !st.bot_token.is_empty() && !users.is_empty();
         let mut readable = std::collections::HashSet::new();
+        let mut writable = std::collections::HashSet::new();
+        let mut pending = std::collections::HashSet::new();
         for guild in scopes.iter().filter_map(|s| s.strip_prefix("guild:")) {
-            if team.contains(guild) || (active && granted(guild)) {
-                readable.insert(guild.to_owned());
-            } else if can_check
+            let role = roles.get(guild).copied();
+            let manager = active && granted(guild);
+            // Nothing is left to check on a server that left the list.
+            let unchecked = can_check
                 && session.manages(guild)
                 && guild.parse::<u64>().is_ok_and(|id| id > 0)
-                && !verified.settles(guild, &users)
-            {
+                && !verified.settles(guild, &users);
+            if role.is_some() || manager {
+                readable.insert(guild.to_owned());
+            } else if unchecked {
                 open = true;
             }
+            // As in `ack_rights`, a viewer role doesn't settle this check.
+            if manager || access_decision(false, Some(role), Access::Moderate) {
+                writable.insert(guild.to_owned());
+            } else if unchecked {
+                pending.insert(guild.to_owned());
+            }
         }
-        verified.readable = Some(readable);
-        // Nothing is left to check on a server that left the list.
-        verified.pending.retain(|guild| session.manages(guild));
+        verified.readable = readable;
+        verified.writable = writable;
+        verified.pending = pending;
     }
+    verified.scopes = all;
     (scopes, open)
 }
 
 // Never serialize a ticket channel or count its warning based only on the
 // OAuth snapshot. Team viewers retain read access without gaining write access.
-fn visible_alerts(
-    st: &AppState,
-    session: &Session,
-    scopes: &[String],
-    alerts: Vec<Alert>,
-    verified: &AlertAuthority,
-) -> Vec<Alert> {
-    let mut access = HashMap::new();
+fn visible_alerts(scopes: &[String], alerts: Vec<Alert>, verified: &AlertAuthority) -> Vec<Alert> {
     let allowed: std::collections::HashSet<_> = scopes.iter().map(String::as_str).collect();
     alerts
         .into_iter()
@@ -3218,12 +3229,8 @@ fn visible_alerts(
             if a.kind != "ticket_category_unconfirmed" {
                 return true;
             }
-            let Some(guild) = a.scope.strip_prefix("guild:") else {
-                return false;
-            };
-            *access
-                .entry(guild.to_owned())
-                .or_insert_with(|| can_view_ticket_alerts(st, session, guild, verified))
+            let guild = a.scope.strip_prefix("guild:");
+            guild.is_some_and(|guild| can_view_ticket_alerts(guild, verified))
         })
         .collect()
 }
@@ -3268,19 +3275,10 @@ fn discord_can_manage(guild: &str, user: &str, server: &Value, member: &Value) -
     })
 }
 
-fn can_view_ticket_alerts(
-    st: &AppState,
-    session: &Session,
-    guild: &str,
-    verified: &AlertAuthority,
-) -> bool {
-    if !verified.tickets {
-        return false;
-    }
-    if let Some(readable) = &verified.readable {
-        return readable.contains(guild);
-    }
-    team_can_view_tickets(st, session, guild) || verified_manager(st, session, guild, verified)
+// Decided by `alert_scopes_with`, like `can_ack_alert`. Before it nothing is
+// visible or writable.
+fn can_view_ticket_alerts(guild: &str, verified: &AlertAuthority) -> bool {
+    verified.tickets && verified.readable.contains(guild)
 }
 
 // Any role in the team of a server shows its ticket warnings.
@@ -3449,13 +3447,18 @@ struct AlertAuthority {
     refused: HashMap<String, Vec<String>>,
     // Only candidates whose check timed out or never completed. This is
     // display state for a scoped retry, never authorization for a write.
+    // `alert_scopes_with` decides it anew for the access it has read.
     pending: std::collections::HashSet<String>,
     // Raw IDs of the servers where Discord answered 403 with code 50001. The
     // bot has no access there, so the check grants and refuses nobody. Its
     // server stays in `pending`, this only tells the reason.
     bot_missing_access: std::collections::HashSet<String>,
-    // Set by `alert_scopes_with` only: the servers whose warnings it shows.
-    readable: Option<std::collections::HashSet<String>>,
+    // Set by `alert_scopes_with` only, from one snapshot: every scope of the
+    // session, whatever is selected, and the raw IDs of the servers whose
+    // warnings are visible and of those where they can be acknowledged.
+    scopes: Vec<String>,
+    readable: std::collections::HashSet<String>,
+    writable: std::collections::HashSet<String>,
 }
 
 impl AlertAuthority {
@@ -3733,20 +3736,14 @@ async fn verify_alert_servers(
     verified
 }
 
-fn can_ack_alert(
-    st: &AppState,
-    session: &Session,
-    alert: &Alert,
-    verified: &AlertAuthority,
-) -> bool {
+fn can_ack_alert(alert: &Alert, verified: &AlertAuthority) -> bool {
     if alert.kind != "ticket_category_unconfirmed" {
         return true;
     }
     let Some(guild) = alert.scope.strip_prefix("guild:") else {
         return false;
     };
-    verified.tickets
-        && (team_can_ack(st, session, guild) || verified_manager(st, session, guild, verified))
+    verified.tickets && verified.writable.contains(guild)
 }
 
 fn verified_manager(
@@ -12615,6 +12612,274 @@ mod tests {
         }
         assert!(other.reserve("a").is_some());
         assert_eq!(budget.recent.lock().unwrap().len(), 1);
+    }
+
+    /// Replace only the stored row of session "own". The next request still
+    /// refreshes with the cached copy and finds `session` in its last snapshot.
+    /// `session` must come from `require_session`: with a display name other than
+    /// the account's, that request would try to save it and lose the session.
+    fn store_final_session(st: &AppState, session: &Session) {
+        let key = session_store_key("own");
+        let row = serde_json::to_string(session).unwrap();
+        st.store.set_config_blob(&key, &row).unwrap();
+    }
+
+    /// The scopes of a page, sorted. Duplicates are kept.
+    fn sorted_scopes(page: &Value) -> Vec<&str> {
+        let scopes = page["scopes"].as_array().unwrap();
+        let mut scopes: Vec<_> = scopes.iter().map(|s| s.as_str().unwrap()).collect();
+        scopes.sort_unstable();
+        scopes
+    }
+
+    #[tokio::test]
+    async fn server_filter_keeps_every_scope_of_the_final_session() {
+        let (mut st, path) = test_dashboard_state();
+        seed_ops_team(&st, "200");
+        join_ops(&st.store, TeamRole::Viewer);
+        let lost = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ok = |_: &str| StatusCode::OK;
+        // Server 200 is in the session's own list and in that of the team.
+        let server = start_alert_discord(&mut st, &["100", "101", "200"], &lost, ok).await;
+        for (id, guild, time) in [
+            ("n101", "101", 6),
+            ("n200", "200", 5),
+            ("a100", "100", 4),
+            ("b100", "100", 3),
+            ("c100", "100", 2),
+            ("n102", "102", 1),
+        ] {
+            push_notice(&st, id, guild, time);
+        }
+        // Every request refreshes with server 101. In its last snapshot that one
+        // is gone and server 102 is new.
+        let mut last = require_session(&st, &own_headers()).unwrap();
+        for guild in &mut last.guilds {
+            if guild.id == "101" {
+                guild.id = "102".into();
+            }
+        }
+        store_final_session(&st, &last);
+
+        let tickets = ticket_client(&[]);
+        let clients: [&[(&str, &str)]; 3] = [&[], &[V2], &tickets];
+        // The rows of each page. Those of server 102 weren't loaded.
+        let cases: [(Option<&str>, &[&[&str]]); 4] = [
+            (None, &[&["n200", "a100"], &["b100", "c100"]]),
+            (Some("100"), &[&["a100", "b100"], &["c100"]]),
+            (Some("200"), &[&["n200"]]),
+            (Some("101"), &[&[]]),
+        ];
+        for client in clients {
+            for (guild, pages) in cases {
+                // Only the whole inbox of a client with checks misses a server.
+                let open = guild.is_none() && client.contains(&("ticket_alerts", "1"));
+                let mut cursor = String::new();
+                for (index, rows) in pages.iter().enumerate() {
+                    let case = format!("{client:?} {guild:?} {index}");
+                    let mut query = client.to_vec();
+                    query.push(("after", cursor.as_str()));
+                    query.extend(guild.map(|id| ("guild", id)));
+                    let page = inbox_page(&st, &query).await;
+                    assert_eq!(
+                        sorted_scopes(&page),
+                        ["account:a", "guild:100", "guild:102", "guild:200"],
+                        "{case}"
+                    );
+                    assert_eq!(alert_ids(&page), *rows, "{case}");
+                    let more = index + 1 < pages.len();
+                    assert_eq!(page["has_more"], more, "{case}");
+                    assert_eq!(page["page_reset"], false, "{case}");
+                    assert_eq!(page["verification_pending"], open, "{case}");
+                    let next = page["next_cursor"].as_str();
+                    assert_eq!(next.is_some(), more, "{case}");
+                    cursor = next.unwrap_or_default().to_string();
+                }
+            }
+        }
+        server.abort();
+        drop(st);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn refused_server_leaves_the_scopes_unless_a_team_shows_it() {
+        let (mut st, path) = test_dashboard_state();
+        seed_ops_team(&st, "101");
+        // Discord grants 100 and refuses 101.
+        let lost = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let ok = |_: &str| StatusCode::OK;
+        let server = start_alert_discord(&mut st, &["100", "101"], &lost, ok).await;
+        push_notice(&st, "n101", "101", 2);
+        push_notice(&st, "n100", "100", 1);
+        let scopes = ["account:a", "guild:100", "guild:101"];
+        let cases: [(Option<&str>, &[&str], bool); 3] = [
+            (None, &["n101", "n100"], true),
+            (Some("101"), &["n101"], true),
+            // Discord is only asked about 100, so 101 stays selectable.
+            (Some("100"), &["n100"], false),
+        ];
+
+        for viewer in [false, true] {
+            if viewer {
+                join_ops(&st.store, TeamRole::Viewer);
+            }
+            for (guild, rows, refused) in cases {
+                let filter: Vec<_> = guild.map(|id| ("guild", id)).into_iter().collect();
+                // Nothing is checked for an old client, so nothing is refused.
+                for (query, checked) in [(ticket_client(&filter), true), (filter, false)] {
+                    let case = format!("{viewer} {query:?}");
+                    let hidden = usize::from(checked && refused && !viewer);
+                    let page = inbox_page(&st, &query).await;
+                    let shown = &scopes[..scopes.len() - hidden];
+                    assert_eq!(sorted_scopes(&page), shown, "{case}");
+                    assert_eq!(alert_ids(&page), &rows[hidden..], "{case}");
+                    assert_eq!(page["verification_pending"], false, "{case}");
+                }
+            }
+        }
+        server.abort();
+        drop(st);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn warning_flags_follow_the_servers_of_the_final_session() {
+        use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+        let (mut st, path) = test_dashboard_state();
+        seed_ops_team(&st, "100");
+        let status = Arc::new(AtomicU16::new(200));
+        let current = status.clone();
+        let respond = move |_: &str| StatusCode::from_u16(current.load(Ordering::SeqCst)).unwrap();
+        let lost = Arc::new(AtomicBool::new(false));
+        let server = start_alert_discord(&mut st, &["100"], &lost, respond).await;
+        push_warning(&st, "w100", "100", 1);
+        let managed = require_session(&st, &own_headers()).unwrap();
+        let mut unmanaged = managed.clone();
+        unmanaged.guilds.clear();
+        let client = ticket_client(&[]);
+        let selected = ticket_client(&[("guild", "100")]);
+
+        // The team shows the warning in every case. Only a viewer who manages the
+        // server in the final session still has a check to wait for.
+        for role in [TeamRole::Viewer, TeamRole::Moderator] {
+            join_ops(&st.store, role);
+            let moderator = role == TeamRole::Moderator;
+            for (code, refreshed, last, unchecked) in [
+                (503, &managed, &managed, true),
+                // The refresh saw nothing to check.
+                (200, &unmanaged, &managed, true),
+                (503, &managed, &unmanaged, false),
+                (503, &unmanaged, &unmanaged, false),
+            ] {
+                let retry = unchecked && !moderator;
+                status.store(code, Ordering::SeqCst);
+                put_session(&st, "own", refreshed.clone());
+                store_final_session(&st, last);
+                for (query, all) in [(&client, true), (&selected, false)] {
+                    let case = format!("{role:?} {code} {unchecked} {all}");
+                    let page = inbox_page(&st, query).await;
+                    assert_eq!(sorted_scopes(&page), ["account:a", "guild:100"], "{case}");
+                    assert_eq!(alert_ids(&page), ["w100"], "{case}");
+                    let row = &page["alerts"][0];
+                    assert_eq!(row["can_acknowledge"], moderator, "{case}");
+                    assert_eq!(row["can_retry_check"], retry, "{case}");
+                    assert_eq!(page["verification_pending"], retry, "{case}");
+                    assert_eq!(page["can_mark_all"], moderator && all, "{case}");
+                }
+                // Reading is settled by the role, so the count is complete.
+                let count = unread_count(&st, &client).await;
+                assert_eq!(count["unread"], 1, "{role:?} {code} {unchecked}");
+                assert_eq!(count["verification_pending"], false, "{role:?} {code}");
+            }
+        }
+
+        // Without a role the server goes with the final session, granted or not.
+        st.store.remove_member("ops", "a").unwrap();
+        for code in [200, 503] {
+            status.store(code, Ordering::SeqCst);
+            put_session(&st, "own", managed.clone());
+            store_final_session(&st, &unmanaged);
+            for query in [&client, &selected] {
+                let page = inbox_page(&st, query).await;
+                assert_eq!(sorted_scopes(&page), ["account:a"], "{code} {query:?}");
+                assert_eq!(page["alerts"], json!([]), "{code} {query:?}");
+                assert_eq!(page["can_mark_all"], false, "{code} {query:?}");
+                assert_eq!(page["verification_pending"], false, "{code} {query:?}");
+            }
+        }
+        server.abort();
+        drop(st);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn list_and_count_follow_the_role_stored_after_the_rows_were_loaded() {
+        use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+        type Change = fn(&AppState);
+        // What a request of session "own" has before it loads its rows.
+        async fn refresh(
+            st: &AppState,
+            query: AlertQuery,
+        ) -> (Session, Vec<String>, AlertAuthority) {
+            let headers = own_headers();
+            let session = require_session(st, &headers).unwrap();
+            let refreshed = verify_and_refresh(st, &headers, &session, None, query, None).await;
+            refreshed.unwrap()
+        }
+        let (mut st, path) = test_dashboard_state();
+        seed_ops_team(&st, "100");
+        let status = Arc::new(AtomicU16::new(200));
+        let current = status.clone();
+        let respond = move |_: &str| StatusCode::from_u16(current.load(Ordering::SeqCst)).unwrap();
+        let lost = Arc::new(AtomicBool::new(false));
+        let server = start_alert_discord(&mut st, &["100"], &lost, respond).await;
+        push_warning(&st, "w100", "100", 1);
+
+        let no_role: Change = |st| st.store.remove_member("ops", "a").unwrap();
+        let viewer: Change = |st| join_ops(&st.store, TeamRole::Viewer);
+        let moderator: Change = |st| join_ops(&st.store, TeamRole::Moderator);
+        let other_user: Change = |st| {
+            add_alert_user(st, "74");
+            drop_alert_user(st, "73");
+        };
+        // The access at the refresh, Discord's status, what changes once the rows
+        // are loaded, whether the list is then open, and the count.
+        let steps = [
+            // No check was planned for a moderator. A viewer needs one to
+            // acknowledge, and someone without a role to see the warning.
+            (moderator, 200, viewer, true, (1, false)),
+            (moderator, 200, no_role, true, (0, true)),
+            // A moderator role settles what Discord left open, a viewer role
+            // only who may read.
+            (viewer, 503, moderator, false, (1, false)),
+            (no_role, 503, moderator, false, (1, false)),
+            (no_role, 503, viewer, true, (1, false)),
+            // The list has Discord's grant. A viewer's count never asked for it.
+            (viewer, 200, no_role, false, (0, true)),
+            // The grant of user 73 doesn't cover user 74. Must be the last step.
+            (viewer, 200, other_user, true, (1, false)),
+        ];
+        let headers = own_headers();
+        for (step, (before, code, change, open, expected)) in steps.into_iter().enumerate() {
+            before(&st);
+            status.store(code, Ordering::SeqCst);
+            let (session, scopes, mut checks) = refresh(&st, AlertQuery::Inbox).await;
+            let (counting, counted, count_checks) = refresh(&st, AlertQuery::Count).await;
+            let rows = st.store.scoped_unread(&counted);
+            assert_eq!(rows.len(), 1, "step {step}");
+
+            change(&st);
+            let list = readable_alert_scopes(&st, &headers, &session, &scopes, None, &mut checks);
+            let (listed, missing) = list.unwrap();
+            assert_eq!(listed, ["account:a", "guild:100"], "step {step}");
+            assert_eq!(missing || !checks.pending.is_empty(), open, "step {step}");
+            let count = count_unread(&st, &headers, &counting, &counted, rows, count_checks);
+            assert_eq!(count.unwrap(), expected, "step {step}");
+        }
+        server.abort();
+        drop(st);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[tokio::test]
