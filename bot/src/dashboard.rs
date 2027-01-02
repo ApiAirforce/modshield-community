@@ -2960,20 +2960,24 @@ async fn list_alerts(
     // beyond the deadline of the multi-server lookup. Only existing scopes
     // are eligible, and a filter never grants access.
     let requested = q.get("guild").map(|id| format!("guild:{id}"));
-    let (current, scopes, verified) = if takes_ticket_alerts(&q) {
+    let selected = requested.as_deref();
+    let (current, scopes, mut verified) = if takes_ticket_alerts(&q) {
         let query = if requested.is_some() {
             AlertQuery::Scoped
         } else {
             AlertQuery::Inbox
         };
-        verify_and_refresh(&st, &headers, &s, requested.as_deref(), query, start).await?
+        verify_and_refresh(&st, &headers, &s, selected, query, start).await?
     } else {
         let scopes = alert_scopes_for_session(&st, &s);
         (s, scopes, AlertAuthority::default())
     };
     // Filter the refreshed scopes, not those from before the check. A team
-    // joined meanwhile belongs in the rows and the cursor, or neither.
-    let page_scopes = select_scopes(&scopes, requested.as_deref());
+    // joined meanwhile belongs in the rows and the cursor, or neither. A
+    // server Discord refused is in neither, unless a team shows it.
+    let rows = st.store.scoped_alerts(&select_scopes(&scopes, selected));
+    let (page_scopes, open) =
+        current_alert_scopes(&st, &current, &scopes, selected, &mut verified)?;
     // Evaluate visibility once per request. Rows and fingerprint share this
     // snapshot, which is independent of the stored alert rows.
     let visible: std::collections::BTreeMap<&str, bool> = page_scopes
@@ -2996,9 +3000,7 @@ async fn list_alerts(
     if page_reset {
         after = None;
     }
-    let alerts: Vec<_> = st
-        .store
-        .scoped_alerts(&page_scopes)
+    let alerts: Vec<_> = rows
         .into_iter()
         .filter(|a| {
             visible
@@ -3012,7 +3014,7 @@ async fn list_alerts(
             .any(|a| !a.read && can_ack_alert(&st, &current, a, &verified));
     // Covers the selected server or the whole inbox. Never derived from
     // alert rows, so it reveals nothing about a hidden warning.
-    let verification_pending = !verified.pending.is_empty();
+    let verification_pending = open || !verified.pending.is_empty();
     let mut page: Vec<_> = alerts
         .into_iter()
         .filter(|a| {
@@ -3089,15 +3091,6 @@ async fn alerts_unread_count(
     Ok(Json(body))
 }
 
-// Access can change once more after the refresh. Decide last, with the rows
-// loaded. A scope lost by then counts nothing, not even ordinary alerts. One
-// snapshot has the account and all servers of its teams, so ordinary alerts
-// and warnings follow the same roles. Reading a role twice could hide a
-// warning and still call the count complete. Without a snapshot there is no
-// count at all.
-// A server known from the session alone counts nothing either once Discord
-// has refused every linked user. Until then its check is open: its ordinary
-// alerts count, and the count says that it is incomplete.
 fn count_unread(
     st: &AppState,
     session: &Session,
@@ -3105,6 +3098,29 @@ fn count_unread(
     unread: Vec<Alert>,
     mut verified: AlertAuthority,
 ) -> Result<(usize, bool), (StatusCode, Json<Value>)> {
+    let (scopes, pending) = current_alert_scopes(st, session, scopes, None, &mut verified)?;
+    let visible = visible_alerts(st, session, &scopes, unread, &verified);
+    Ok((visible.len(), pending))
+}
+
+// Access can change once more after the refresh. List and count decide last,
+// with the rows loaded, and an acknowledgement after its checks. A scope lost
+// by then shows nothing, not even ordinary alerts. One snapshot has the account
+// and all servers of its teams, so ordinary alerts and warnings follow the same
+// roles. Reading a role twice could hide a warning and still call the answer
+// complete. Without a snapshot there is no answer at all.
+// A server known from the session alone shows nothing either once Discord has
+// refused every linked user. Until then its check is open: its ordinary alerts
+// are visible, and the answer says that it is incomplete.
+// Returns those of the refreshed `scopes` that remain, only the `selected` one
+// if set, and whether anything about them is open. Sets `verified.readable`.
+fn current_alert_scopes(
+    st: &AppState,
+    session: &Session,
+    scopes: &[String],
+    selected: Option<&str>,
+    verified: &mut AlertAuthority,
+) -> Result<(Vec<String>, bool), (StatusCode, Json<Value>)> {
     let (account, team) = st
         .store
         .alert_access_snapshot(&session.account_id)
@@ -3122,10 +3138,11 @@ fn count_unread(
     let own = session.guilds.iter().map(|g| &g.id);
     let servers = own.filter(|guild| !refused(guild)).chain(&team);
     current.extend(servers.map(|guild| format!("guild:{guild}")));
+    let current = select_scopes(&current, selected);
     // The rows cover the scopes of the refresh. Those of a scope added since
-    // then are missing, so the count stays open. Leaving out those of a lost
+    // then are missing, so the answer stays open. Leaving out those of a lost
     // scope doesn't make it incomplete.
-    let mut pending = verified.tickets && current.iter().any(|scope| !scopes.contains(scope));
+    let mut open = verified.tickets && current.iter().any(|scope| !scopes.contains(scope));
     let mut scopes = scopes.to_vec();
     scopes.retain(|scope| current.contains(scope));
     if verified.tickets {
@@ -3140,13 +3157,12 @@ fn count_unread(
                 && guild.parse::<u64>().is_ok_and(|id| id > 0)
                 && !verified.settles(guild, &users)
             {
-                pending = true;
+                open = true;
             }
         }
         verified.readable = Some(readable);
     }
-    let visible = visible_alerts(st, session, &scopes, unread, &verified);
-    Ok((visible.len(), pending))
+    Ok((scopes, open))
 }
 
 // Never serialize a ticket channel or count its warning based only on the
@@ -3405,7 +3421,7 @@ struct AlertAuthority {
     // bot has no access there, so the check grants and refuses nobody. Its
     // server stays in `pending`, this only tells the reason.
     bot_missing_access: std::collections::HashSet<String>,
-    // Set by `count_unread` only: the servers whose warnings it counts.
+    // Set by `current_alert_scopes` only: the servers whose warnings it shows.
     readable: Option<std::collections::HashSet<String>>,
 }
 
@@ -3726,12 +3742,16 @@ async fn alert_mark_read(
         .get("scope")
         .map(String::as_str)
         .filter(|scope| scope.starts_with("guild:") && takes_ticket_alerts(&q));
-    let (current, scopes, verified) = if selected.is_some() {
+    let (current, scopes, mut verified) = if selected.is_some() {
         verify_and_refresh(&st, &headers, &s, selected, AlertQuery::Scoped, None).await?
     } else {
         let scopes = alert_scopes_for_session(&st, &s);
         (s, scopes, AlertAuthority::default())
     };
+    // The read flag is shared. After a refusal not even an ordinary alert of
+    // that server is found. Only the sent scope was checked, so what is open
+    // elsewhere doesn't matter here.
+    let (scopes, _) = current_alert_scopes(&st, &current, &scopes, None, &mut verified)?;
     // The one scope whose ticket warnings are visible to this request.
     let ticket_scope = selected.filter(|scope| {
         scope
@@ -3770,20 +3790,22 @@ async fn alerts_read_all(
     Query(q): Query<HashMap<String, String>>,
 ) -> ApiResult {
     let s = require_session(&st, &headers)?;
-    let (current, scopes, verified) = if takes_ticket_alerts(&q) {
+    let (current, scopes, mut verified) = if takes_ticket_alerts(&q) {
         let start = q.get("start").and_then(|v| v.parse::<usize>().ok());
         verify_and_refresh(&st, &headers, &s, None, AlertQuery::Acknowledge, start).await?
     } else {
         let scopes = alert_scopes_for_session(&st, &s);
         (s, scopes, AlertAuthority::default())
     };
+    // The read flag is shared. Leave alerts alone that the list hides.
+    let (scopes, open) = current_alert_scopes(&st, &current, &scopes, None, &mut verified)?;
     let n = st
         .store
         .mark_scopes_read(&scopes, |a| can_ack_alert(&st, &current, a, &verified))
         .map_err(|e| deny(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
     // This says only whether eligible servers could be verified, even
     // when no warning exists. Return the number actually acknowledged.
-    let incomplete = !verified.pending.is_empty();
+    let incomplete = open || !verified.pending.is_empty();
     Ok(Json(
         json!({ "ok": !incomplete, "marked": n, "incomplete": incomplete }),
     ))
@@ -6114,7 +6136,12 @@ async fn claim_guild(
     // to the write. The transaction that stores the claim has the last word.
     let token = cookie_value(&headers, "session").unwrap_or_default();
     st.store
-        .commit_guild_claim(&claim, &session_store_key(&token), uid.as_deref())
+        .commit_guild_claim(
+            &claim,
+            &session_store_key(&token),
+            uid.as_deref(),
+            |account| account_is_operator(&st, account),
+        )
         .map_err(|e| match e {
             ClaimError::SessionGone => deny(StatusCode::UNAUTHORIZED, "not logged in"),
             ClaimError::Forbidden => deny(
@@ -10829,11 +10856,16 @@ mod tests {
                 let answer = read_one(&st, id, &scoped).await;
                 assert_eq!(answer, missing, "{id} {code}");
             }
-            // Ordinary messages don't depend on the result.
+            // An open check doesn't stop an ordinary message, a refusal hides
+            // it as well.
             st.store.mark_alert_read("n1", false).unwrap();
-            assert_eq!(read_one(&st, "n1", &scoped).await.0, StatusCode::OK);
-            assert!(is_read(&st, "n1"));
+            let ordinary = read_one(&st, "n1", &scoped).await;
+            let refused = (code, lost_right) != open;
+            assert_eq!(ordinary == missing, refused, "{code}");
+            assert_eq!(is_read(&st, "n1"), !refused, "{code}");
         }
+        // Only the warning is left for the count below.
+        st.store.mark_alert_read("n1", true).unwrap();
 
         // A viewer may read it: an open check is worth a retry, a finished one
         // without the right is a refusal. Unknown IDs stay unknown.
@@ -10929,9 +10961,16 @@ mod tests {
                 let hidden = read_one_logged(&st, &reads, id, &scoped).await;
                 assert_eq!(hidden, missing, "{id} {code}");
             }
+            // Only an open check still lets it through, a refusal hides it.
             let (ordinary, log) = read_one_logged(&st, &reads, "n101", &scoped).await;
-            assert_eq!(ordinary.0, StatusCode::OK, "{code}");
+            let expected = if code == 503 {
+                StatusCode::OK
+            } else {
+                StatusCode::NOT_FOUND
+            };
+            assert_eq!(ordinary.0, expected, "{code}");
             assert_eq!(log, &asked[..requests], "{code}");
+            assert_eq!(is_read(&st, "n101"), code == 503, "{code}");
         }
 
         // From here on Discord would grant 101 and 100. Without an authorised
@@ -11339,6 +11378,103 @@ mod tests {
             let old = unread_count(&st, &[]).await;
             assert_eq!(old["unread"], 2, "{viewer} {code}");
             assert_eq!(old["verification_pending"], false, "{viewer} {code}");
+        }
+        server.abort();
+        drop(st);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn refused_server_lists_ordinary_alerts_only_through_a_team() {
+        use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+        let (mut st, path) = test_dashboard_state();
+        seed_ops_team(&st, "101");
+        let status = Arc::new(AtomicU16::new(200));
+        let current = status.clone();
+        // Discord always grants 100. Its answer about 101 changes.
+        let respond = move |path: &str| {
+            if path.starts_with("/guilds/101") {
+                StatusCode::from_u16(current.load(Ordering::SeqCst)).unwrap()
+            } else {
+                StatusCode::OK
+            }
+        };
+        let lost = Arc::new(AtomicBool::new(false));
+        let server = start_alert_discord(&mut st, &["100", "101"], &lost, respond).await;
+        push_unread(&st, "health_low", "h101", "101", 2);
+        push_unread(&st, "health_low", "h100", "100", 1);
+        let both = ["h101", "h100"];
+        let client = ticket_client(&[]);
+        let selected = ticket_client(&[("guild", "101")]);
+        let scoped = ticket_client(&[("scope", "guild:101")]);
+        let old_clients: [&[(&str, &str)]; 2] = [&[], &[V2]];
+        let unread_again = || {
+            for id in both {
+                st.store.mark_alert_read(id, false).unwrap();
+            }
+        };
+
+        for (viewer, code, denied, rows, pending) in [
+            // An open check of 101 hides nothing. A lost right and a 404 do.
+            (false, 503, false, &both[..], true),
+            (false, 200, true, &both[1..], false),
+            (false, 404, false, &both[1..], false),
+            // The refusal isn't remembered once Discord grants the right.
+            (false, 200, false, &both[..], false),
+            // A viewer of 101 sees its alert, whatever Discord answers.
+            (true, 503, false, &both[..], true),
+            (true, 200, true, &both[..], false),
+            (true, 404, false, &both[..], false),
+        ] {
+            if viewer {
+                join_ops(&st.store, TeamRole::Viewer);
+            }
+            status.store(code, Ordering::SeqCst);
+            lost.store(denied, Ordering::SeqCst);
+            let case = format!("{viewer} {code} {denied}");
+
+            let inbox = inbox_page(&st, &client).await;
+            assert_eq!(alert_ids(&inbox), rows, "{case}");
+            assert_eq!(inbox["has_more"], false, "{case}");
+            assert_eq!(inbox["verification_pending"], pending, "{case}");
+            let only_101 = inbox_page(&st, &selected).await;
+            let shown = rows.contains(&"h101");
+            assert_eq!(alert_ids(&only_101), &both[..usize::from(shown)], "{case}");
+            assert_eq!(only_101["verification_pending"], pending, "{case}");
+
+            // The count agrees. A viewer's count needs no check of 101.
+            let count = unread_count(&st, &client).await;
+            assert_eq!(count["unread"], rows.len(), "{case}");
+            assert_eq!(count["verification_pending"], pending && !viewer, "{case}");
+
+            // Only what is shown can be acknowledged, alone or with the rest.
+            // A hidden alert answers like an unknown ID and stays unread.
+            let missing = read_one(&st, "missing", &scoped).await;
+            let single = read_one(&st, "h101", &scoped).await;
+            assert_eq!(single == missing, !shown, "{case}");
+            assert_eq!(is_read(&st, "h101"), shown, "{case}");
+            unread_again();
+            let bulk = read_all(&st, &client).await;
+            assert_eq!(bulk["marked"], rows.len(), "{case}");
+            assert_eq!(bulk["incomplete"], pending, "{case}");
+            assert_eq!(is_read(&st, "h101"), shown, "{case}");
+            assert!(is_read(&st, "h100"), "{case}");
+            unread_again();
+
+            // Nothing is checked for an old client, so nothing is refused.
+            for old in old_clients {
+                let page = inbox_page(&st, old).await;
+                assert_eq!(alert_ids(&page), both, "{case} {old:?}");
+                let count = unread_count(&st, old).await;
+                assert_eq!(count["unread"], 2, "{case} {old:?}");
+                let (single, _) = read_one(&st, "h101", old).await;
+                assert_eq!(single, StatusCode::OK, "{case} {old:?}");
+                assert!(is_read(&st, "h101"), "{case} {old:?}");
+                unread_again();
+                let bulk = read_all(&st, old).await;
+                assert_eq!(bulk["marked"], 2, "{case} {old:?}");
+                unread_again();
+            }
         }
         server.abort();
         drop(st);
@@ -12139,8 +12275,12 @@ mod tests {
             .unwrap()
             .0;
             assert_eq!(second["page_reset"], true);
-            assert_eq!(second["alerts"][0]["id"], "new-100");
-            let boundary = second["next_cursor"].as_str().unwrap();
+            // A refusal hides the ordinary notices of this server as well. That
+            // leaves no boundary, so the next request starts from the top.
+            let rows: &[&str] = if pending { &["new-100"] } else { &[] };
+            assert_eq!(alert_ids(&second), rows);
+            assert_eq!(second["next_cursor"].is_string(), pending);
+            let boundary = second["next_cursor"].as_str().unwrap_or_default();
             authority.store(true, Ordering::SeqCst);
             http_status.store(200, Ordering::SeqCst);
             let restored_all = list_alerts(
@@ -12151,7 +12291,7 @@ mod tests {
             .await
             .unwrap()
             .0;
-            assert_eq!(restored_all["page_reset"], true);
+            assert_eq!(restored_all["page_reset"], pending);
             assert_eq!(restored_all["alerts"][0]["id"], "shared");
             http_status.store(code, Ordering::SeqCst);
             authority.store(false, Ordering::SeqCst);

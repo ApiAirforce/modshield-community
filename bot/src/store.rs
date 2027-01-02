@@ -2966,17 +2966,20 @@ impl RedbStore {
     /// can have changed since, so this transaction decides: the session at
     /// `session_key` is live and belongs to that account, the account is active,
     /// the Discord identity the live check confirmed is still linked, and the
-    /// account's team role may claim. Exclusive: of two racing claims only one
+    /// account's team role may claim. An impersonated session also needs a
+    /// delegation that is still valid. Exclusive: of two racing claims only one
     /// wins. A Discord claim without a `discord_uid` is refused.
     pub fn commit_guild_claim(
         &self,
         claim: &GuildClaim,
         session_key: &str,
         discord_uid: Option<&str>,
+        is_operator: impl Fn(&Account) -> bool,
     ) -> Result<(), ClaimError> {
         let account_id = claim.claimed_by.as_str();
-        let now = chrono::Utc::now().timestamp();
         let w = self.db.begin_write().map_err(|e| e.to_string())?;
+        // Only now: waiting for the transaction can outlast the session.
+        let now = chrono::Utc::now().timestamp();
         {
             let mut cfg = w.open_table(CONFIG).map_err(|e| e.to_string())?;
             let session = cfg
@@ -2997,11 +3000,28 @@ impl RedbStore {
                 .and_then(|v| serde_json::from_str::<Account>(v.value()).ok())
                 .filter(|a| !a.disabled && (impersonated || !a.operator.require_relogin))
                 .ok_or(ClaimError::SessionGone)?;
+            let members = w.open_table(TEAM_MEMBERS).map_err(|e| e.to_string())?;
+            if impersonated {
+                let actor_id = session["impersonator_id"].as_str().unwrap_or_default();
+                let actor = accounts
+                    .get(actor_id)
+                    .map_err(|e| e.to_string())?
+                    .and_then(|v| serde_json::from_str::<Account>(v.value()).ok())
+                    .filter(|a| !a.disabled && !a.operator.require_relogin)
+                    .ok_or(ClaimError::SessionGone)?;
+                let delegated = match session["impersonation_via"].as_str() {
+                    Some("operator") => is_operator(&actor),
+                    Some("team") => Self::owns_team_of(&members, actor_id, account_id)?,
+                    _ => false,
+                };
+                if !delegated || account.operator.block_impersonation || is_operator(&account) {
+                    return Err(ClaimError::SessionGone);
+                }
+            }
             let linked = match discord_uid {
                 Some(uid) => account.has_identity("discord", uid),
                 None => claim.platform != "discord",
             };
-            let members = w.open_table(TEAM_MEMBERS).map_err(|e| e.to_string())?;
             let may_claim = members
                 .get(Self::team_member_key(&claim.team_id, account_id).as_str())
                 .map_err(|e| e.to_string())?
@@ -3016,6 +3036,35 @@ impl RedbStore {
         }
         self.commit_checked(w)?;
         Ok(())
+    }
+
+    /// Whether `actor_id` owns a team `account_id` is a member of, inside the
+    /// caller's transaction. An impersonated session doesn't record which team
+    /// allowed it, so every team that would allow it now counts.
+    fn owns_team_of(
+        members: &redb::Table<'_, &'static str, &'static str>,
+        actor_id: &str,
+        account_id: &str,
+    ) -> Result<bool, String> {
+        for row in members.iter().map_err(|e| e.to_string())? {
+            let (_, raw) = row.map_err(|e| e.to_string())?;
+            let Ok(m) = serde_json::from_str::<TeamMember>(raw.value()) else {
+                continue;
+            };
+            if m.account_id != actor_id || m.role != TeamRole::Owner {
+                continue;
+            }
+            let key = Self::team_member_key(&m.team_id, account_id);
+            if members
+                .get(key.as_str())
+                .map_err(|e| e.to_string())?
+                .and_then(|v| serde_json::from_str::<TeamMember>(v.value()).ok())
+                .is_some()
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Write `guild_team:` + `team_guild:` inside the caller's transaction.
@@ -4437,6 +4486,7 @@ mod tests {
                 "account_id": account,
                 "expires_unix": expires,
                 "impersonator_id": actor,
+                "impersonation_via": actor.map(|_| "team"),
             });
             s.set_config_blob(key, &row.to_string()).unwrap();
         };
@@ -4475,7 +4525,7 @@ mod tests {
             claimed_unix: now,
         };
         let server = claim("999123", "discord");
-        let attempt = |uid: Option<&str>| s.commit_guild_claim(&server, key, uid);
+        let attempt = |uid: Option<&str>| s.commit_guild_claim(&server, key, uid, |_| false);
         let refused = |uid: Option<&str>, why: ClaimError| {
             assert_eq!(attempt(uid), Err(why));
             assert!(s.get_config_blob("guild_team:999123").is_none());
@@ -4538,12 +4588,154 @@ mod tests {
         assert_eq!(attempt(Some("42")), Ok(()));
         assert_eq!(attempt(Some("42")), Err(ClaimError::Taken));
         let chat = claim("tg:-100500", "telegram");
-        assert_eq!(s.commit_guild_claim(&chat, key, None), Ok(()));
+        assert_eq!(s.commit_guild_claim(&chat, key, None, |_| false), Ok(()));
+        let owner = Account {
+            id: "owner".into(),
+            display_name: "Owner".into(),
+            identities: Vec::new(),
+            ..admin.clone()
+        };
+        s.save_account(&owner).unwrap();
         sign_in("admin", now + 300, Some("owner"));
         let workspace = claim("slack:T1", "slack");
-        assert_eq!(s.commit_guild_claim(&workspace, key, None), Ok(()));
+        assert_eq!(
+            s.commit_guild_claim(&workspace, key, None, |_| false),
+            Ok(())
+        );
         assert_eq!(s.team_for_guild("999123").unwrap().claimed_by, "admin");
         assert_eq!(s.guilds_for_team("team01").len(), 3);
+    }
+
+    /// "admin" may claim for team01, which "owner" owns. "heir" is a viewer there,
+    /// "operator" is no member. Returns a claim made as "admin".
+    fn seed_delegated_claim(s: &RedbStore) -> GuildClaim {
+        for id in ["owner", "admin", "heir", "operator"] {
+            s.save_account(&Account {
+                id: id.into(),
+                email: None,
+                email_verified: false,
+                password_hash: None,
+                display_name: id.into(),
+                identities: Vec::new(),
+                created_unix: 1,
+                disabled: false,
+                ui_theme: None,
+                operator: Default::default(),
+            })
+            .unwrap();
+        }
+        s.create_team("team01", "T", "owner", 1).unwrap();
+        for (id, role) in [("admin", TeamRole::Admin), ("heir", TeamRole::Viewer)] {
+            s.add_member(&TeamMember {
+                team_id: "team01".into(),
+                account_id: id.into(),
+                role,
+                added_unix: 2,
+                added_by: "owner".into(),
+            })
+            .unwrap();
+        }
+        GuildClaim {
+            guild: "tg:-100500".into(),
+            team_id: "team01".into(),
+            name: "G".into(),
+            icon: None,
+            platform: "telegram".into(),
+            claimed_by: "admin".into(),
+            claimed_unix: 3,
+        }
+    }
+
+    /// A session of "admin", opened by `actor` as `via` ("team" or "operator").
+    fn put_delegated_session(s: &RedbStore, key: &str, actor: &str, via: &str, expires: i64) {
+        let row = serde_json::json!({
+            "account_id": "admin",
+            "expires_unix": expires,
+            "impersonator_id": actor,
+            "impersonation_via": via,
+        });
+        s.set_config_blob(key, &row.to_string()).unwrap();
+    }
+
+    #[test]
+    fn a_claim_by_an_impersonated_session_ends_with_the_rights_behind_it() {
+        let ts = TempStore::new("claimrights");
+        let s = &ts.store;
+        let expires = chrono::Utc::now().timestamp() + 300;
+        let key = "dash_session:delegated";
+        let claim = seed_delegated_claim(s);
+        let attempt = |guild: &str, is_operator: fn(&Account) -> bool| {
+            let chat = GuildClaim {
+                guild: guild.into(),
+                ..claim.clone()
+            };
+            s.commit_guild_claim(&chat, key, None, is_operator)
+        };
+        let refused = |why: &str| {
+            assert_eq!(
+                attempt("tg:-100500", |_| false),
+                Err(ClaimError::SessionGone),
+                "{why}"
+            );
+            assert!(s.get_config_blob("guild_team:tg:-100500").is_none());
+            assert!(s.get_config_blob("team_guild:team01:tg:-100500").is_none());
+        };
+
+        // The session row stays as the request found it. Only the ownership
+        // changes before the write, and "admin" may claim throughout.
+        for (actor, next, guild) in [("owner", "heir", "tg:-1"), ("heir", "admin", "tg:-2")] {
+            put_delegated_session(s, key, actor, "team", expires);
+            assert_eq!(attempt(guild, |_| false), Ok(()), "{actor} owns the team");
+            s.transfer_ownership("team01", next).unwrap();
+            let role = s.member_role("team01", "admin").unwrap();
+            assert!(role.can_edit_guild());
+            refused(actor);
+        }
+
+        // An operator needs no role in the team, only the operator rights.
+        put_delegated_session(s, key, "operator", "operator", expires);
+        assert_eq!(attempt("tg:-3", |a| a.id == "operator"), Ok(()));
+        refused("no longer an operator");
+    }
+
+    #[test]
+    fn a_claim_by_an_impersonated_session_ends_with_session_role_or_account() {
+        let ts = TempStore::new("claimactor");
+        let s = &ts.store;
+        let now = chrono::Utc::now().timestamp();
+        let key = "dash_session:delegated";
+        let chat = seed_delegated_claim(s);
+        let sign_in = |expires: i64| put_delegated_session(s, key, "owner", "team", expires);
+        let attempt = || s.commit_guild_claim(&chat, key, None, |_| false);
+        let refused = |why: ClaimError| {
+            assert_eq!(attempt(), Err(why));
+            assert!(s.get_config_blob("guild_team:tg:-100500").is_none());
+            assert!(s.get_config_blob("team_guild:team01:tg:-100500").is_none());
+        };
+
+        sign_in(now - 1);
+        refused(ClaimError::SessionGone);
+        sign_in(now + 300);
+        s.delete_config_blob(key).unwrap();
+        refused(ClaimError::SessionGone);
+
+        sign_in(now + 300);
+        s.set_member_role("team01", "admin", TeamRole::Viewer)
+            .unwrap();
+        refused(ClaimError::Forbidden);
+        s.set_member_role("team01", "admin", TeamRole::Admin)
+            .unwrap();
+
+        let mut blocked = s.get_account("admin").unwrap();
+        blocked.disabled = true;
+        s.save_account(&blocked).unwrap();
+        refused(ClaimError::SessionGone);
+
+        // A forced re-login of the account is for its own sessions only.
+        blocked.disabled = false;
+        blocked.operator.require_relogin = true;
+        s.save_account(&blocked).unwrap();
+        assert_eq!(attempt(), Ok(()));
     }
 
     #[test]
